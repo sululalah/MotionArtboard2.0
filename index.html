@@ -12,8 +12,7 @@
 <nav class="nav">
   <button class="nav-tab active" data-tab="artboard">Motion Artboard-lines</button>
   <button class="nav-tab" data-tab="hide">Motion Artboard-chunks</button>
-  <button class="nav-tab" data-tab="presence">Presence</button>
-  <button class="nav-tab" data-tab="partner">Partner</button>
+  <button class="nav-tab" data-tab="partner">Line Mode</button>
 </nav>
 
 <!-- ════════════════════════════════════════════════
@@ -70,6 +69,14 @@
           </select>
         </div>
         <div id="ab-track-mode-hint" style="font-size:0.58rem;color:var(--text3);line-height:1.35;">Stable: smoothest lines and strongest dropout recovery</div>
+        <div class="control-row" style="align-items:center;gap:0.7rem;flex-wrap:wrap;">
+          <span class="sep">Sources</span>
+          <label style="font-size:0.62rem;display:flex;align-items:center;gap:0.25rem;opacity:0.7;"><input type="checkbox" checked disabled> Pose</label>
+          <label style="font-size:0.62rem;display:flex;align-items:center;gap:0.25rem;"><input type="checkbox" id="ab-src-seg" checked> Segmentation</label>
+          <label style="font-size:0.62rem;display:flex;align-items:center;gap:0.25rem;"><input type="checkbox" id="ab-src-flow" checked> Optical flow</label>
+        </div>
+        <div id="ab-fusion-stats" style="font-size:0.58rem;color:var(--text3);line-height:1.35;min-height:1.6em;"></div>
+        <div style="font-size:0.55rem;color:var(--text3);line-height:1.35;">Preview rings: white = pose, cyan = optical flow, orange = segmentation, red = predicted</div>
         <div class="ab-brush-style-grid">
           <button type="button" class="brush-style-btn active" data-style="soft">Soft</button>
           <button type="button" class="brush-style-btn" data-style="ink">Ink</button>
@@ -198,9 +205,9 @@
   <div class="statusbar"><div class="status-dot" id="ab-status-dot"></div><span id="ab-status-text">Select a source and mode to begin</span></div>
 </div>
 
-<div class="page" id="tab-presence">
+<div class="page" id="tab-partner">
   <div class="ab-mode-bar">
-    <button class="presence-mode-btn active" data-presence-mode="thermal">Thermal silhouette</button>
+    <button class="presence-mode-btn active" data-presence-mode="lines">Line mode</button>
   </div>
   <div class="ab-layout">
     <div class="ab-sidebar">
@@ -223,6 +230,12 @@
         <label class="btn" id="presence-import-btn" for="presence-video-input" style="display:none"><svg width="11" height="11" viewBox="0 0 12 12" fill="none"><path d="M6 1v7M3 4l3-3 3 3M1 9v1.5A.5.5 0 001.5 11h9a.5.5 0 00.5-.5V9" stroke="currentColor" stroke-width="1" stroke-linecap="round" stroke-linejoin="round"/></svg>Import video</label>
         <input type="file" id="presence-video-input" accept="video/*">
       </div>
+      <div id="presence-player" style="display:none;align-items:center;gap:0.5rem;">
+        <button type="button" class="btn" id="presence-play-btn" style="min-width:2.6rem;padding:0.3rem 0.5rem;">❚❚</button>
+        <input type="range" id="presence-seek" min="0" max="1000" value="0" step="1" style="flex:1;min-width:0;">
+        <span id="presence-time" style="font-size:0.6rem;color:var(--text2);white-space:nowrap;">0:00 / 0:00</span>
+      </div>
+      <div id="presence-import-info" style="display:none;font-size:0.62rem;line-height:1.4;color:var(--text2);word-break:break-all;"></div>
       <div class="ab-card">
         <div class="ab-card-title">Canvas ratio</div>
         <div class="ab-ratio-orientations">
@@ -244,8 +257,14 @@
           <button type="button" class="ratio-btn presence-ratio-btn is-hidden" data-ratio="2:3" data-orientation="vertical">2:3</button>
         </div>
       </div>
+      <div class="ab-card">
+        <div class="ab-card-title">Shadow trail</div>
+        <div class="color-row"><input type="checkbox" id="presence-trail-on" checked><label class="color-swatch-label" for="presence-trail-on">Keep trail</label></div>
+        <div class="control-row"><span class="sep">Fade</span><input type="range" id="presence-trail-fade" min="0" max="100" step="1" value="4"><span class="value-display" id="presence-trail-display">4</span></div>
+        <div class="control-row" style="gap:0.5rem;align-items:center;"><button class="btn" id="presence-trail-clear" type="button">Clear trail</button><span style="font-size:0.58rem;color:var(--text3);">0 = never fades · higher = fades faster</span></div>
+      </div>
      
-      <div class="ab-card presence-only-control">
+      <div class="ab-card presence-only-control is-partner-hidden">
         <div class="ab-card-title">Body part colours</div>
         <div class="color-row"><input type="checkbox" id="presence-enable-head" checked><label class="color-swatch-label" for="presence-enable-head">Head</label><input type="color" id="presence-color-head" value="#e8735a"><code class="ab-hex-display" id="presence-hex-head">#E8735A</code></div>
         <div class="color-row"><input type="checkbox" id="presence-enable-right-arm" checked><label class="color-swatch-label" for="presence-enable-right-arm">Right arm</label><input type="color" id="presence-color-right-arm" value="#eab08d"><code class="ab-hex-display" id="presence-hex-right-arm">#EAB08D</code></div>
@@ -259,30 +278,27 @@
     <div style="display:flex;flex-direction:column;gap:0.75rem;flex:1;">
       <div class="panel-label" id="presence-page-title">Artboard</div>
       <div class="ab-canvas-wrap" id="presence-canvas-wrap" style="aspect-ratio:16/9;">
+        <button type="button" class="ab-fullscreen-btn" id="presence-fullscreen-btn" title="Fullscreen artboard">⤢</button>
         <canvas id="presence-main-canvas" style="display:block;width:100%;height:100%;"></canvas>
         <canvas id="presence-camera-overlay" class="presence-camera-overlay" aria-label="Camera and body-part drawing overlay"></canvas>
         <canvas id="presence-drawing-overlay" class="presence-drawing-overlay" aria-label="Draw body parts"></canvas>
+        <div id="presence-rec-overlay" style="position:absolute;top:8px;right:8px;font-size:0.58rem;letter-spacing:0.12em;color:var(--danger);background:rgba(255,248,240,0.92);padding:0.2rem 0.5rem;border-radius:2px;border:1px solid var(--danger-lt);display:none;z-index:5;">● REC</div>
+      </div>
+      <div class="control-row" style="flex-wrap:wrap;gap:0.5rem;align-items:center;">
+        <button class="record-btn" id="presence-rec-btn"><span class="record-dot"></span>Save the Artboard video</button>
+        <span style="font-size:0.6rem;color:var(--text3);">Press to start recording the artboard, press again to stop and download a .webm file.</span>
       </div>
     </div>
   </div>
-  <div class="statusbar"><div class="status-dot" id="presence-status-dot"></div><span id="presence-status-text">Ready for presence tracking</span></div>
-</div>
-
-<div class="page" id="tab-partner">
-  <div class="ab-mode-bar">
-    <button class="presence-mode-btn active" data-presence-mode="lines">Line mode</button>
-  </div>
-  <div id="partner-presence-host"></div>
+  <div class="statusbar"><div class="status-dot" id="presence-status-dot"></div><span id="presence-status-text">Ready for line mode</span></div>
 </div>
 
 <!-- Hidden downscale canvases -->
-<canvas id="ref-scale-c" style="display:none"></canvas>
-<canvas id="cam-scale-c" style="display:none"></canvas>
 
-<script src="https://unpkg.com/ml5@1/dist/ml5.min.js"></script>
+<script src="https://unpkg.com/ml5@1.5.0/dist/ml5.min.js"></script>
 <script src="p5.brush.js"></script>
+<script src="tracker.js"></script>
 <script src="script.js"></script>
-<script src="https://unpkg.com/ml5@1/dist/ml5.js"></script>
 
 
 </body>

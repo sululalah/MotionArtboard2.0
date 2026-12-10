@@ -1,21 +1,65 @@
 'use strict';
 
 // ════════════════════════════════════════════════════
+//  CAMERA HUB — one shared webcam stream for every tab
+//  attach(videoEl) → opens the camera if needed (or reuses the live stream)
+//  detach(videoEl) → camera is released only when the last consumer leaves
+// ════════════════════════════════════════════════════
+const CameraHub=(()=>{
+  const CONSTRAINTS={video:{width:640,height:480,facingMode:'user'},audio:false};
+  let stream=null,pending=null;
+  const consumers=new Set();
+  const alive=s=>!!s&&s.getVideoTracks().some(t=>t.readyState==='live');
+  function acquire(){
+    if(alive(stream)) return Promise.resolve(stream);
+    if(pending) return pending;           // two tabs asking at once share one request
+    pending=navigator.mediaDevices.getUserMedia(CONSTRAINTS).then(s=>{
+      stream=s; pending=null;
+      s.getVideoTracks().forEach(t=>t.addEventListener('ended',()=>{ if(stream===s) stream=null; }));
+      return s;
+    }).catch(err=>{ pending=null; throw err; });
+    return pending;
+  }
+  async function attach(el){
+    const s=await acquire();
+    consumers.add(el);
+    if(el.srcObject!==s) el.srcObject=s;
+    return s;
+  }
+  function detach(el){
+    if(!el) return;
+    consumers.delete(el);
+    if(el.srcObject instanceof MediaStream) el.srcObject=null;
+    if(!consumers.size && stream){
+      stream.getTracks().forEach(t=>t.stop());
+      stream=null;
+    }
+  }
+  return {attach,detach,get active(){return alive(stream);}};
+})();
+
+// Which tabs share a page/camera. Moving inside a group keeps the camera running.
+const TAB_GROUP={artboard:'artboard',hide:'artboard',partner:'line'};
+
+// ════════════════════════════════════════════════════
 //  TAB SWITCHING
 // ════════════════════════════════════════════════════
 document.querySelectorAll('.nav-tab').forEach(t=>{
   t.addEventListener('click',()=>{
+    const prevTab=document.querySelector('.nav-tab.active')?.dataset.tab;
+    if(prevTab&&prevTab!==t.dataset.tab){
+      window.dispatchEvent(new CustomEvent('tab-leave',{detail:{from:prevTab,to:t.dataset.tab,groupChanged:TAB_GROUP[prevTab]!==TAB_GROUP[t.dataset.tab]}}));
+    }
     document.querySelectorAll('.nav-tab,.page').forEach(x=>x.classList.remove('active'));
     t.classList.add('active');
     const page=document.getElementById('tab-'+t.dataset.tab)||document.getElementById('tab-artboard');
     page.classList.add('active');
-    window.dispatchEvent(new CustomEvent('presence-view',{detail:t.dataset.tab==='partner'?'partner':'presence'}));
     window.dispatchEvent(new CustomEvent('artboard-display-mode',{detail:t.dataset.tab==='hide'?'hide':'artboard'}));
   });
 });
 
 (function(){
-  const presencePage=document.getElementById('tab-presence');
+  const presencePage=document.getElementById('tab-partner');
   if(!presencePage) return;
 
   const modelButtons=[...document.querySelectorAll('.presence-mode-btn')];
@@ -35,24 +79,53 @@ document.querySelectorAll('.nav-tab').forEach(t=>{
   const statusDot=document.getElementById('presence-status-dot');
   const statusText=document.getElementById('presence-status-text');
   const presenceCanvasWrap=document.getElementById('presence-canvas-wrap');
+  const presenceFullscreenBtn=document.getElementById('presence-fullscreen-btn');
   const presenceOrientationButtons=Array.from(document.querySelectorAll('.presence-ratio-orientation-btn'));
   const presenceRatioButtons=Array.from(document.querySelectorAll('.presence-ratio-btn'));
   const sourceMode={cam:'cam',vid:'vid'};
   let activeSource='cam';
-  let mode='thermal';
+  let mode='lines';
   let stream=null;
   let segmenter=null;
-  let lut=[];
-  let heatCanvas=null;
-  let heatCtx=null;
-  let acc=null;
   let lastVideoTime=-1;
   let presenceRaf=0;
   let presenceMask=null;
-  let presencePose=null;
-  let presencePoseDetector=null;
-  let presencePoseDetecting=false;
+  // Shadow trail: the mask is accumulated (max with a decayed copy of the previous result) so past positions linger and fade
+  const trailOnEl=document.getElementById('presence-trail-on');
+  const trailFadeEl=document.getElementById('presence-trail-fade');
+  const trailDisplayEl=document.getElementById('presence-trail-display');
+  const trailClearBtn=document.getElementById('presence-trail-clear');
+  let trailBuf=null, lastRawMask=null;
+  const trailOn=()=>!trailOnEl || trailOnEl.checked;
   let presenceAspectRatio='16:9';
+  let mirror=true;            // live camera is shown as a mirror; imported videos are shown as recorded
+  let sourceLive=false;       // a camera or imported video is currently feeding the loop
+  let loopDirty=true;         // something changed (resize, colour, seek, new pose) → redraw even if the video is paused
+  let lastLoopTime=-1;
+  let importedUrl=null;
+  const importInfo=document.getElementById('presence-import-info');
+  const recBtn=document.getElementById('presence-rec-btn');
+  const playerBar=document.getElementById('presence-player');
+  const playBtn=document.getElementById('presence-play-btn');
+  const seekBar=document.getElementById('presence-seek');
+  const timeLabel=document.getElementById('presence-time');
+  let seeking=false;
+  function syncPlayer(){
+    if(!playerBar || playerBar.style.display==='none') return;
+    const d=video.duration, t=video.currentTime;
+    if(!seeking && Number.isFinite(d) && d>0) seekBar.value=String(Math.round(t/d*1000));
+    timeLabel.textContent=fmtTime(t)+' / '+fmtTime(d);
+    playBtn.textContent=video.paused?'▶':'❚❚';
+  }
+  if(playBtn){
+    playBtn.addEventListener('click',()=>{
+      if(video.paused){ if(video.ended) video.currentTime=0; video.play().catch(()=>{}); } else video.pause();
+    });
+    seekBar.addEventListener('input',()=>{ seeking=true; if(Number.isFinite(video.duration)) video.currentTime=video.duration*seekBar.value/1000; syncPlayer(); loopDirty=true; });
+    seekBar.addEventListener('change',()=>{ seeking=false; });
+    ['timeupdate','play','pause','ended','seeked','durationchange'].forEach(ev=>video.addEventListener(ev,syncPlayer));
+  }
+  const recOverlay=document.getElementById('presence-rec-overlay');
   let presenceOverlayEnabled=false;
   let presenceOverlayOpacity=0.4;
   let presenceDrawTool='draw';
@@ -75,27 +148,6 @@ document.querySelectorAll('.nav-tab').forEach(t=>{
     if(statusDot) statusDot.classList.toggle('active', active);
   }
 
-  function buildLUT(){
-    const stops=[
-      [0.00,[0,0,0]],
-      [0.20,[60,0,110]],
-      [0.40,[190,20,60]],
-      [0.60,[255,110,0]],
-      [0.80,[255,220,40]],
-      [1.00,[255,255,255]],
-    ];
-    lut=[];
-    for(let i=0;i<256;i++){
-      const t=i/255;
-      let k=0;
-      while(k<stops.length-2&&t>stops[k+1][0]) k++;
-      const [t0,c0]=stops[k];
-      const [t1,c1]=stops[k+1];
-      const u=(t-t0)/(t1-t0||1);
-      lut.push(c0.map((v,j)=>v+(c1[j]-v)*u));
-    }
-  }
-
   async function initPresenceSegmenter(){
     if(segmenter) return;
     try{
@@ -110,7 +162,7 @@ document.querySelectorAll('.nav-tab').forEach(t=>{
         outputConfidenceMasks:true,
         outputCategoryMask:false,
       });
-      setPresenceStatus('Presence ready — thermal silhouette active', true);
+      setPresenceStatus('Line mode ready', true);
     }catch(err){
       console.error(err);
       setPresenceStatus('Presence model failed to load', false);
@@ -124,13 +176,17 @@ document.querySelectorAll('.nav-tab').forEach(t=>{
     const h=rect.height || canvas.clientHeight || 360;
     const nextW=Math.max(1,Math.floor(w));
     const nextH=Math.max(1,Math.floor(h));
+    let changed=false;
     [canvas,cameraOverlay,drawingOverlay].forEach(el=>{
       if(el && (el.width!==nextW || el.height!==nextH)){
         el.width=nextW;
         el.height=nextH;
+        changed=true;
       }
     });
     renderPresenceDrawings();
+    // resizing a canvas wipes it → repaint right away so the artboard never goes blank or stalls
+    if(changed){ loopDirty=true; if(!presenceInTick) presenceRenderLoop(); }
   }
 
   function getPresenceCoverRect(srcW,srcH,dstW,dstH){
@@ -148,8 +204,7 @@ document.querySelectorAll('.nav-tab').forEach(t=>{
     const frame=getPresenceCoverRect(video.videoWidth,video.videoHeight,w,h);
     cameraOverlayCtx.save();
     cameraOverlayCtx.globalAlpha=presenceOverlayOpacity;
-    cameraOverlayCtx.translate(w,0);
-    cameraOverlayCtx.scale(-1,1);
+    if(mirror){ cameraOverlayCtx.translate(w,0); cameraOverlayCtx.scale(-1,1); }
     cameraOverlayCtx.drawImage(video,frame.x,frame.y,frame.width,frame.height);
     cameraOverlayCtx.restore();
   }
@@ -194,67 +249,28 @@ document.querySelectorAll('.nav-tab').forEach(t=>{
       if(!mask) return;
       const w=mask.width;
       const h=mask.height;
-      const data=mask.getAsFloat32Array();
+      const raw=Float32Array.from(mask.getAsFloat32Array());   // copy: the mask's buffer is released by close()
+      lastRawMask=raw;
+      let data=raw;
+      if(trailOn()){
+        const f=(parseInt(trailFadeEl?trailFadeEl.value:'4',10)||0)/500;   // same scale as the Artboard's Fade slider (0 = never fades)
+        if(!trailBuf || trailBuf.length!==raw.length) trailBuf=Float32Array.from(raw);
+        else{
+          const keep=1-f;
+          for(let i=0;i<raw.length;i++){
+            const faded=trailBuf[i]*keep, c=raw[i];
+            trailBuf[i]=c>faded?c:(faded<0.01?0:faded);
+          }
+        }
+        data=trailBuf;
+      }
       presenceMask={data,w,h};
+      loopDirty=true;
 
-      if(!heatCanvas || heatCanvas.width!==w || heatCanvas.height!==h){
-        heatCanvas=document.createElement('canvas');
-        heatCanvas.width=w;
-        heatCanvas.height=h;
-        heatCtx=heatCanvas.getContext('2d');
-        acc=new Float32Array(w*h);
-      }
-
-      const imageData=heatCtx.createImageData(w,h);
-      const pixels=imageData.data;
-      const decay=0.8;
-      for(let i=0;i<data.length;i++){
-        const m=data[i];
-        acc[i]=m>acc[i]?acc[i]*0.4+m*0.6:acc[i]*decay+m*(1-decay);
-        const v=Math.min(1,Math.pow(acc[i],1.6));
-        const c=lut[Math.min(255, Math.max(0, Math.floor(v*255)))];
-        const o=i*4;
-        pixels[o]=c[0]; pixels[o+1]=c[1]; pixels[o+2]=c[2]; pixels[o+3]=255*Math.min(1, v*1.8);
-      }
-      heatCtx.putImageData(imageData,0,0);
       mask.close();
     });
   }
 
-
-  function renderThermal(){
-    const ctx=canvas.getContext('2d');
-    const w=canvas.width;
-    const h=canvas.height;
-    ctx.clearRect(0,0,w,h);
-    ctx.fillStyle='#030a12';
-    ctx.fillRect(0,0,w,h);
-    if(!video || !video.videoWidth || !video.videoHeight) return;
-
-    if(!heatCanvas) return;
-
-    ctx.save();
-    ctx.translate(w/2,h/2);
-    ctx.scale(-1,1);
-    const frame=getPresenceCoverRect(heatCanvas.width,heatCanvas.height,w,h);
-    const drawW=frame.width;
-    const drawH=frame.height;
-    const hasPose=!!presencePose;
-    ctx.filter='blur(18px)';
-    ctx.globalAlpha=hasPose?0.22:0.65;
-    ctx.drawImage(heatCanvas,frame.x-w/2,frame.y-h/2,drawW,drawH);
-    ctx.filter='blur(8px)';
-    ctx.globalAlpha=hasPose?0.16:0.52;
-    ctx.drawImage(heatCanvas,frame.x-w/2,frame.y-h/2,drawW,drawH);
-    ctx.filter='blur(2px)';
-    ctx.globalCompositeOperation='screen';
-    ctx.globalAlpha=hasPose?0.2:0.6;
-    ctx.drawImage(heatCanvas,frame.x-w/2,frame.y-h/2,drawW,drawH);
-    ctx.restore();
-
-    renderPresenceThermalColorWash();
-    renderPresencePoseOverlay();
-  }
 
   function hexToRgb(hex){
     const raw=hex.replace('#','');
@@ -290,181 +306,6 @@ document.querySelectorAll('.nav-tab').forEach(t=>{
     return entry.input.value;
   }
 
-  function drawPresenceSegment(ctx,start,end,startColor,endColor,width,glow=20){
-    const grad=ctx.createLinearGradient(start.x,start.y,end.x,end.y);
-    grad.addColorStop(0,startColor);
-    grad.addColorStop(0.7,mixHex(startColor,endColor,0.5));
-    grad.addColorStop(1,endColor);
-    ctx.save();
-    ctx.lineCap='round';
-    ctx.lineJoin='round';
-    ctx.lineWidth=width;
-    ctx.strokeStyle=grad;
-    ctx.shadowBlur=glow;
-    ctx.shadowColor=startColor;
-    ctx.beginPath();
-    ctx.moveTo(start.x,start.y);
-    ctx.lineTo(end.x,end.y);
-    ctx.stroke();
-    ctx.restore();
-  }
-
-  function drawPresenceCircle(ctx,center,radius,color,edgeColor,width=2){
-    const glow = ctx.createRadialGradient(center.x,center.y,radius*0.2,center.x,center.y,radius*1.4);
-    glow.addColorStop(0,color);
-    glow.addColorStop(0.72,mixHex(color,edgeColor,0.4));
-    glow.addColorStop(1,edgeColor);
-    ctx.save();
-    ctx.beginPath();
-    ctx.fillStyle=glow;
-    ctx.arc(center.x,center.y,radius,0,Math.PI*2);
-    ctx.fill();
-    ctx.beginPath();
-    ctx.lineWidth=width;
-    ctx.strokeStyle=ctx.createRadialGradient(center.x,center.y,radius*0.5,center.x,center.y,radius*1.3);
-    ctx.strokeStyle=glow;
-    ctx.arc(center.x,center.y,radius,0,Math.PI*2);
-    ctx.stroke();
-    ctx.restore();
-  }
-
-  function renderPresenceThermalColorWash(){
-    if(!presencePose || !video || !video.videoWidth || !video.videoHeight || !canvas) return;
-    const ctx=canvas.getContext('2d');
-    const w=canvas.width;
-    const h=canvas.height;
-    const keypoints=presencePose.keypoints||[];
-    const getPoint=(name)=>{
-      const kp=keypoints.find(p=>p.name===name || p.part===name);
-      const score=Number(kp?.score ?? kp?.confidence ?? 0);
-      if(!kp || !Number.isFinite(kp.x) || !Number.isFinite(kp.y) || score < 0.25) return null;
-      const frame=getPresenceCoverRect(video.videoWidth,video.videoHeight,w,h);
-      return {
-        x:frame.x+(kp.x/video.videoWidth)*frame.width-w/2,
-        y:frame.y+(kp.y/video.videoHeight)*frame.height-h/2
-      };
-    };
-
-    const nose=getPoint('nose');
-    const leftShoulder=getPoint('left_shoulder');
-    const rightShoulder=getPoint('right_shoulder');
-    const leftElbow=getPoint('left_elbow');
-    const rightElbow=getPoint('right_elbow');
-    const leftWrist=getPoint('left_wrist');
-    const rightWrist=getPoint('right_wrist');
-    const leftHip=getPoint('left_hip');
-    const rightHip=getPoint('right_hip');
-    const leftKnee=getPoint('left_knee');
-    const rightKnee=getPoint('right_knee');
-    const leftAnkle=getPoint('left_ankle');
-    const rightAnkle=getPoint('right_ankle');
-    if(!nose && !leftShoulder && !rightShoulder && !leftHip && !rightHip) return;
-
-    const shoulderSpan=(leftShoulder && rightShoulder)
-      ? Math.hypot(rightShoulder.x-leftShoulder.x, rightShoulder.y-leftShoulder.y)
-      : Math.min(w,h)*0.24;
-    const torsoWidth=Math.max(30, shoulderSpan*0.42);
-    const limbWidth=Math.max(24, shoulderSpan*0.3);
-    const legWidth=Math.max(26, shoulderSpan*0.34);
-
-    ctx.save();
-    ctx.translate(w/2,h/2);
-    ctx.scale(-1,1);
-    ctx.globalCompositeOperation='screen';
-    ctx.globalAlpha=0.66;
-
-    if(isPresencePartEnabled('leftArm') && leftShoulder){
-      drawPresenceSegment(ctx,leftShoulder,leftElbow||leftWrist||leftHip,hexToRgba(getPresencePartColor('leftArm'),0.72),hexToRgba(getPresencePartColor('leftArm'),0.72),limbWidth,30);
-    }
-    if(isPresencePartEnabled('rightArm') && rightShoulder){
-      drawPresenceSegment(ctx,rightShoulder,rightElbow||rightWrist||rightHip,hexToRgba(getPresencePartColor('rightArm'),0.72),hexToRgba(getPresencePartColor('rightArm'),0.72),limbWidth,30);
-    }
-    if(isPresencePartEnabled('leftLeg') && leftHip){
-      drawPresenceSegment(ctx,leftHip,leftKnee||leftAnkle||leftHip,hexToRgba(getPresencePartColor('leftLeg'),0.7),hexToRgba(getPresencePartColor('leftLeg'),0.72),legWidth,32);
-      if(leftKnee&&leftAnkle)drawPresenceSegment(ctx,leftKnee,leftAnkle,hexToRgba(getPresencePartColor('leftLeg'),0.7),hexToRgba(getPresencePartColor('leftLeg'),0.72),legWidth*0.86,30);
-    }
-    if(isPresencePartEnabled('rightLeg') && rightHip){
-      drawPresenceSegment(ctx,rightHip,rightKnee||rightAnkle||rightHip,hexToRgba(getPresencePartColor('rightLeg'),0.7),hexToRgba(getPresencePartColor('rightLeg'),0.72),legWidth,32);
-      if(rightKnee&&rightAnkle)drawPresenceSegment(ctx,rightKnee,rightAnkle,hexToRgba(getPresencePartColor('rightLeg'),0.7),hexToRgba(getPresencePartColor('rightLeg'),0.72),legWidth*0.86,30);
-    }
-    if(isPresencePartEnabled('torso') && leftShoulder && rightShoulder){
-      drawPresenceSegment(ctx,leftShoulder,rightShoulder,hexToRgba(getPresencePartColor('torso'),0.65),hexToRgba(getPresencePartColor('torso'),0.6),torsoWidth*0.55,24);
-    }
-    if(isPresencePartEnabled('hip') && leftHip && rightHip){
-      drawPresenceSegment(ctx,leftHip,rightHip,hexToRgba(getPresencePartColor('hip'),0.72),hexToRgba(getPresencePartColor('hip'),0.72),torsoWidth*0.62,24);
-    }
-    if(isPresencePartEnabled('torso') && leftShoulder && leftHip){
-      drawPresenceSegment(ctx,leftShoulder,leftHip,hexToRgba(getPresencePartColor('torso'),0.66),hexToRgba(getPresencePartColor('torso'),0.62),torsoWidth,32);
-    }
-    if(isPresencePartEnabled('torso') && rightShoulder && rightHip){
-      drawPresenceSegment(ctx,rightShoulder,rightHip,hexToRgba(getPresencePartColor('torso'),0.66),hexToRgba(getPresencePartColor('torso'),0.62),torsoWidth,32);
-    }
-    if(isPresencePartEnabled('head') && nose){
-      drawPresenceCircle(ctx,nose,Math.max(26, shoulderSpan*0.44),hexToRgba(getPresencePartColor('head'),0.74),hexToRgba(getPresencePartColor('hip'),0.68),2);
-    }
-    if(isPresencePartEnabled('hip') && (leftHip || rightHip)){
-      const hipCenter=leftHip && rightHip ? {x:(leftHip.x+rightHip.x)/2,y:(leftHip.y+rightHip.y)/2} : leftHip || rightHip;
-      drawPresenceCircle(ctx,hipCenter,Math.max(22, shoulderSpan*0.24),hexToRgba(getPresencePartColor('hip'),0.7),hexToRgba(getPresencePartColor('leftLeg'),0.62),2);
-    }
-
-    ctx.restore();
-  }
-
-  function renderPresencePoseOverlay(){
-    if(!presencePose || !video || !video.videoWidth || !video.videoHeight || !canvas) return;
-    const ctx=canvas.getContext('2d');
-    const w=canvas.width; const h=canvas.height;
-    const pose=presencePose;
-    const keypoints=pose.keypoints||[];
-    const getPoint=(name)=>{
-      const kp=keypoints.find(p=>p.name===name || p.part===name);
-      const score=Number(kp?.score ?? kp?.confidence ?? 0);
-      if(!kp || !Number.isFinite(kp.x) || !Number.isFinite(kp.y) || score < 0.25) return null;
-      const frame=getPresenceCoverRect(video.videoWidth,video.videoHeight,w,h);
-      return {
-        x:frame.x+(kp.x/video.videoWidth)*frame.width-w/2,
-        y:frame.y+(kp.y/video.videoHeight)*frame.height-h/2
-      };
-    };
-    const nose=getPoint('nose');
-    const leftShoulder=getPoint('left_shoulder');
-    const rightShoulder=getPoint('right_shoulder');
-    const leftElbow=getPoint('left_elbow');
-    const rightElbow=getPoint('right_elbow');
-    const leftWrist=getPoint('left_wrist');
-    const rightWrist=getPoint('right_wrist');
-    const leftHip=getPoint('left_hip');
-    const rightHip=getPoint('right_hip');
-    const leftKnee=getPoint('left_knee');
-    const rightKnee=getPoint('right_knee');
-    const leftAnkle=getPoint('left_ankle');
-    const rightAnkle=getPoint('right_ankle');
-    if(!nose && !leftShoulder && !rightShoulder && !leftHip && !rightHip) return;
-
-    ctx.save();
-    ctx.translate(w/2,h/2);
-    ctx.scale(-1,1);
-
-    if(isPresencePartEnabled('leftArm') && leftShoulder) drawPresenceSegment(ctx,leftShoulder,leftElbow||leftWrist||leftHip,getPresencePartColor('leftArm'),getPresencePartColor('leftArm'),10,18);
-    if(isPresencePartEnabled('rightArm') && rightShoulder) drawPresenceSegment(ctx,rightShoulder,rightElbow||rightWrist||rightHip,getPresencePartColor('rightArm'),getPresencePartColor('rightArm'),10,18);
-    if(isPresencePartEnabled('leftLeg') && leftHip) drawPresenceSegment(ctx,leftHip,leftKnee||leftAnkle||leftHip,getPresencePartColor('leftLeg'),getPresencePartColor('leftLeg'),12,18);
-    if(isPresencePartEnabled('leftLeg')&&leftKnee&&leftAnkle)drawPresenceSegment(ctx,leftKnee,leftAnkle,getPresencePartColor('leftLeg'),getPresencePartColor('leftLeg'),10,16);
-    if(isPresencePartEnabled('rightLeg') && rightHip) drawPresenceSegment(ctx,rightHip,rightKnee||rightAnkle||rightHip,getPresencePartColor('rightLeg'),getPresencePartColor('rightLeg'),12,18);
-    if(isPresencePartEnabled('rightLeg')&&rightKnee&&rightAnkle)drawPresenceSegment(ctx,rightKnee,rightAnkle,getPresencePartColor('rightLeg'),getPresencePartColor('rightLeg'),10,16);
-    if(isPresencePartEnabled('hip') && leftShoulder && rightShoulder) drawPresenceSegment(ctx,leftShoulder,rightShoulder,getPresencePartColor('hip'),getPresencePartColor('head'),8,12);
-    if(isPresencePartEnabled('hip') && leftHip && rightHip) drawPresenceSegment(ctx,leftHip,rightHip,getPresencePartColor('hip'),getPresencePartColor('hip'),8,12);
-
-    if(isPresencePartEnabled('head') && nose){
-      const headRadius=Math.max(18, Math.min(w*0.12, h*0.12));
-      drawPresenceCircle(ctx,nose,headRadius,getPresencePartColor('head'),getPresencePartColor('hip'),2);
-    }
-    if(isPresencePartEnabled('hip') && (leftHip || rightHip)){
-      const hipCenter = leftHip && rightHip ? {x:(leftHip.x+rightHip.x)/2,y:(leftHip.y+rightHip.y)/2} : leftHip || rightHip;
-      drawPresenceCircle(ctx,hipCenter,Math.max(14, Math.min(w*0.06, h*0.06)),getPresencePartColor('hip'),getPresencePartColor('leftLeg'),2);
-    }
-    ctx.restore();
-  }
-
   function renderLineMode(){
     const ctx=canvas.getContext('2d');
     const w=canvas.width;
@@ -475,13 +316,13 @@ document.querySelectorAll('.nav-tab').forEach(t=>{
     if(!video || !video.videoWidth || !video.videoHeight) return;
     ctx.save();
     ctx.translate(w/2,h/2);
-    ctx.scale(-1,1);
+    ctx.scale(mirror?-1:1,1);
     ctx.filter='grayscale(1) brightness(0.55) contrast(1.25)';
     const frame=getPresenceCoverRect(video.videoWidth,video.videoHeight,w,h);
     ctx.drawImage(video,frame.x-w/2,frame.y-h/2,frame.width,frame.height);
     ctx.restore();
 
-    if(!presenceMask) return;
+    if(!presenceMask) return;   // segmenter not ready (or unavailable) → just the video
     const maskCanvas=document.createElement('canvas');
     maskCanvas.width=presenceMask.w;
     maskCanvas.height=presenceMask.h;
@@ -496,34 +337,43 @@ document.querySelectorAll('.nav-tab').forEach(t=>{
     }
     mctx.putImageData(data,0,0);
 
+    // the white shadow is always the mirror image of what the video shows (camera: video flipped / mask raw; import: video raw / mask flipped)
     ctx.save();
     ctx.globalAlpha=0.85;
     ctx.filter='contrast(1.4)';
+    if(!mirror){ ctx.translate(w,0); ctx.scale(-1,1); }
     const maskFrame=getPresenceCoverRect(maskCanvas.width,maskCanvas.height,w,h);
     ctx.drawImage(maskCanvas,maskFrame.x,maskFrame.y,maskFrame.width,maskFrame.height);
     ctx.restore();
 
-    renderPresencePoseOverlay();
   }
 
-  function presenceRenderLoop(){
-    cancelAnimationFrame(presenceRaf);
-    getMaskFrame();
-    updatePresencePose();
-    if(mode==='thermal') renderThermal();
-    else renderLineMode();
-    renderPresenceCameraOverlay();
-    renderPresenceDrawings();
-    if(video && video.readyState >= 2 && !video.paused){
-      presenceRaf=requestAnimationFrame(presenceRenderLoop);
-    }
+  let presenceInTick=false;
+  // public entry: draw now and keep going (safe to call from anywhere, never stacks loops)
+  function presenceRenderLoop(){ loopDirty=true; presenceTick(); }
+  function presenceTick(){
+    cancelAnimationFrame(presenceRaf); presenceRaf=0;
+    presenceInTick=true;
+    try{
+      const ready=!!video && video.readyState>=2;
+      const t=ready?video.currentTime:-1;
+      // a paused video that hasn't changed needs no work, but the loop stays alive so play/seek/resize pick up instantly
+      const idle=ready && video.paused && t===lastLoopTime && !loopDirty;
+      if(!idle){
+        loopDirty=false; lastLoopTime=t;
+        try{ getMaskFrame(); }catch(err){ console.warn('mask frame:',err); }
+        renderLineMode();
+        renderPresenceCameraOverlay();
+        renderPresenceDrawings();
+      }
+    }finally{ presenceInTick=false; }
+    if(sourceLive && presencePage.offsetParent!==null) presenceRaf=requestAnimationFrame(presenceTick);
   }
 
   function setPresenceMode(nextMode){
-    mode=nextMode;
+    mode=nextMode||'lines';
     modelButtons.forEach(btn=>btn.classList.toggle('active', btn.dataset.presenceMode===mode));
-    if(mode==='thermal') setPresenceStatus('Thermal silhouette mode', true);
-    else setPresenceStatus('Line mode', true);
+    setPresenceStatus('Line mode', true);
     presenceRenderLoop();
   }
 
@@ -548,52 +398,61 @@ document.querySelectorAll('.nav-tab').forEach(t=>{
   }
 
   function switchSource(nextSource){
+    if(nextSource!==activeSource && sourceLive) stopPresenceCamera(true);   // only one source at a time
     activeSource=nextSource;
     sourceButtons.cam.classList.toggle('active', nextSource===sourceMode.cam);
     sourceButtons.vid.classList.toggle('active', nextSource===sourceMode.vid);
     importBtn.style.display=nextSource===sourceMode.vid ? 'inline-flex' : 'none';
-    camBtn.style.display=nextSource===sourceMode.cam ? 'inline-flex' : 'none';
-    stopBtn.style.display='none';
-    if(nextSource===sourceMode.cam){
-      feedIdleMsg.textContent='Start camera or import video';
-    } else {
-      feedIdleMsg.textContent='Import a video to analyse';
+    camBtn.style.display=nextSource===sourceMode.cam && !sourceLive ? 'inline-flex' : 'none';
+    stopBtn.style.display=sourceLive ? 'inline-flex' : 'none';
+    stopBtn.textContent=nextSource===sourceMode.vid ? 'Close Video' : 'Stop Camera';
+    if(!sourceLive){
+      feedIdleMsg.textContent=nextSource===sourceMode.cam ? 'Start camera or import video' : 'Import a video to analyse';
     }
   }
 
-  function initPresencePoseDetector(){
-    if(presencePoseDetector || !window.ml5 || !ml5.bodyPose) return;
-    presencePoseDetector=ml5.bodyPose(modelReady);
-    function modelReady(){
-      setPresenceStatus('Pose overlay ready', true);
-    }
+  function resetPresenceFrameState(){
+    presenceMask=null; trailBuf=null; lastRawMask=null;
+    lastVideoTime=-1; lastLoopTime=-1; loopDirty=true;
   }
 
-  function updatePresencePose(){
-    if(!presencePoseDetector || presencePoseDetecting || !video || video.readyState < 2) return;
-    presencePoseDetecting=true;
-    presencePoseDetector.detect(video,(results,err)=>{
-      presencePoseDetecting=false;
-      if(err){
-        return;
-      }
-      if(results && results.length) presencePose=results[0];
-      else presencePose=null;
-    });
+  function clearPresenceTrail(){
+    trailBuf=lastRawMask?Float32Array.from(lastRawMask):null;
+    if(presenceMask && lastRawMask) presenceMask={data:trailOn()?trailBuf:lastRawMask,w:presenceMask.w,h:presenceMask.h};
+    loopDirty=true;
+  }
+  if(trailFadeEl) trailFadeEl.addEventListener('input',()=>{ if(trailDisplayEl) trailDisplayEl.textContent=trailFadeEl.value; });
+  if(trailClearBtn) trailClearBtn.addEventListener('click',clearPresenceTrail);
+  if(trailOnEl) trailOnEl.addEventListener('change',clearPresenceTrail);
+  video.addEventListener('seeked',()=>{ if(trailBuf) clearPresenceTrail(); loopDirty=true; presenceRenderLoop(); });   // repaint the frame the seek landed on
+  video.addEventListener('loadeddata',()=>{ loopDirty=true; });   // jumping in time must not drag old shadows along
+
+  function fmtTime(sec){
+    if(!Number.isFinite(sec)) return '0:00';
+    const m=Math.floor(sec/60), r=Math.floor(sec%60);
+    return m+':'+String(r).padStart(2,'0');
   }
 
   async function startPresenceCamera(){
     try{
-      const streamObj = await navigator.mediaDevices.getUserMedia({video:{width:640,height:480,facingMode:'user'},audio:false});
-      stream = streamObj;
-      video.srcObject=stream;
+      if(sourceLive) stopPresenceCamera(true);
+      activeSource=sourceMode.cam;
+      mirror=true;
+      stream = await CameraHub.attach(video);
+      video.controls=false;
+      if(playerBar) playerBar.style.display='none';
+      video.style.transform='scaleX(-1)';
+      video.style.objectFit='cover';
       video.style.display='block';
       feedIdle.style.display='none';
+      if(importInfo) importInfo.style.display='none';
       camBtn.style.display='none';
       stopBtn.style.display='inline-flex';
+      stopBtn.textContent='Stop Camera';
       await video.play();
-      await initPresenceSegmenter();
-      initPresencePoseDetector();
+      resetPresenceFrameState();
+      sourceLive=true;
+      initPresenceSegmenter();          // the silhouette model loads in the background — the live view starts immediately
       setPresenceStatus('Presence camera live', true);
       presenceRenderLoop();
     }catch(err){
@@ -602,39 +461,116 @@ document.querySelectorAll('.nav-tab').forEach(t=>{
     }
   }
 
-  function stopPresenceCamera(){
+  // Stops whichever source is running (camera or imported video) and returns the left panel to its idle state.
+  function stopPresenceCamera(silent){
+    if(isPresenceRecording()) stopPresenceRec();
     if(stream){
-      stream.getTracks().forEach(track=>track.stop());
+      CameraHub.detach(video);
       stream=null;
     }
+    sourceLive=false;
+    cancelAnimationFrame(presenceRaf); presenceRaf=0;
     if(video){
       video.pause();
       video.srcObject=null;
+      video.removeAttribute('src');
+      video.onloadedmetadata=null; video.onerror=null;
+      try{ video.load(); }catch(_){}
+      video.controls=false;
+      video.style.transform='scaleX(-1)';
+      video.style.objectFit='cover';
     }
+    if(importedUrl){ URL.revokeObjectURL(importedUrl); importedUrl=null; }
     video.style.display='none';
-    presencePose=null;
-    presencePoseDetecting=false;
+    if(importInfo) importInfo.style.display='none';
+    if(playerBar) playerBar.style.display='none';
+    resetPresenceFrameState();
+    mirror=true;
     feedIdle.style.display='flex';
-    camBtn.style.display='inline-flex';
+    const isVid=activeSource===sourceMode.vid;
+    camBtn.style.display=isVid?'none':'inline-flex';
     stopBtn.style.display='none';
-    setPresenceStatus('Camera stopped', false);
+    feedIdleMsg.textContent=isVid?'Import a video to analyse':'Start camera or import video';
+    if(!silent) setPresenceStatus(isVid?'Video closed':'Camera stopped', false);
+    presenceRenderLoop();     // repaint the empty artboard
   }
 
   function onVideoFileSelected(event){
     const file=event.target.files[0];
     if(!file) return;
+    if(sourceLive) stopPresenceCamera(true);       // a live camera (or earlier video) must not stay behind the new file
+    activeSource=sourceMode.vid;
+    sourceButtons.cam.classList.remove('active'); sourceButtons.vid.classList.add('active');
+    camBtn.style.display='none'; importBtn.style.display='inline-flex';
     const url=URL.createObjectURL(file);
-    video.src = url;
-    video.style.display='block';
-    feedIdle.style.display='none';
-    video.onloadedmetadata=async ()=>{
-      await initPresenceSegmenter();
-      initPresencePoseDetector();
-      video.play();
+    importedUrl=url;
+    setPresenceStatus('Loading video…', false);
+    // handlers first, then src (so a fast load can't slip past them)
+    video.onloadedmetadata=()=>{
+      mirror=false;                                 // imported video keeps its original orientation; the white shadow is its mirror image
+      video.controls=false;
+      if(playerBar){ playerBar.style.display='flex'; }
+      video.style.transform='none';
+      video.style.objectFit='contain';
+      video.style.display='block';
+      feedIdle.style.display='none';
+      stopBtn.style.display='inline-flex'; stopBtn.textContent='Close Video';
+      if(importInfo){
+        importInfo.textContent='✓ Uploaded — '+file.name+' · '+fmtTime(video.duration)+' · '+video.videoWidth+'×'+video.videoHeight+' · '+(file.size/1048576).toFixed(1)+' MB';
+        importInfo.style.display='block';
+      }
+      resetPresenceFrameState();
+      sourceLive=true;
+      initPresenceSegmenter();
       setPresenceStatus('Imported video ready', true);
+      syncPlayer();
+      video.play().catch(()=>{});                   // if autoplay is refused the viewer simply waits on the first frame
       presenceRenderLoop();
     };
+    video.onerror=()=>{
+      console.error('video load error',video.error);
+      stopPresenceCamera(true);
+      setPresenceStatus('Could not read this video — try an mp4 (H.264) or webm file', false);
+    };
+    video.srcObject=null;
+    video.muted=true;
+    video.src=url;
+    video.load();
+    event.target.value='';                          // lets the same file be imported again
   }
+
+  // ── Save the Artboard video (records the Line Mode canvas, like the Artboard tab does)
+  let presenceMR=null, presenceRecChunks=[];
+  const isPresenceRecording=()=>!!presenceMR && presenceMR.state!=='inactive';
+  function startPresenceRec(){
+    if(typeof MediaRecorder==='undefined' || !canvas.captureStream){ setPresenceStatus('Video recording is not supported in this browser', false); return; }
+    presenceRecChunks=[];
+    const captured=canvas.captureStream(30);
+    const mime=['video/webm;codecs=vp9','video/webm;codecs=vp8','video/webm'].find(m=>MediaRecorder.isTypeSupported(m));
+    presenceMR=new MediaRecorder(captured, mime?{mimeType:mime,videoBitsPerSecond:5000000}:undefined);
+    presenceMR.ondataavailable=e=>{ if(e.data && e.data.size>0) presenceRecChunks.push(e.data); };
+    presenceMR.onstop=()=>{
+      captured.getTracks().forEach(t=>t.stop());
+      if(!presenceRecChunks.length){ setPresenceStatus('Nothing was recorded', false); return; }
+      const name='line-mode-'+Date.now()+'.webm';
+      const href=URL.createObjectURL(new Blob(presenceRecChunks,{type:'video/webm'}));
+      const a=Object.assign(document.createElement('a'),{download:name,href});
+      document.body.appendChild(a); a.click(); a.remove();
+      setTimeout(()=>URL.revokeObjectURL(href),60000);
+      setPresenceStatus('Saved '+name, true);
+    };
+    presenceMR.start(250);
+    if(recBtn){ recBtn.classList.add('recording'); recBtn.innerHTML='<span class="record-dot"></span>Stop &amp; Save'; }
+    if(recOverlay) recOverlay.style.display='block';
+    setPresenceStatus('Recording the artboard…', true);
+    presenceRenderLoop();
+  }
+  function stopPresenceRec(){
+    if(isPresenceRecording()) presenceMR.stop();
+    if(recBtn){ recBtn.classList.remove('recording'); recBtn.innerHTML='<span class="record-dot"></span>Save the Artboard video'; }
+    if(recOverlay) recOverlay.style.display='none';
+  }
+  if(recBtn) recBtn.addEventListener('click',()=>{ isPresenceRecording()?stopPresenceRec():startPresenceRec(); });
 
   Object.entries(presenceBodyParts).forEach(([key,part])=>{
     if(part.input){ part.input.addEventListener('input',()=>{ setPresenceColorLabels(); if(presenceRenderLoop) presenceRenderLoop(); }); }
@@ -692,8 +628,20 @@ document.querySelectorAll('.nav-tab').forEach(t=>{
   sourceButtons.cam.addEventListener('click',()=>switchSource(sourceMode.cam));
   sourceButtons.vid.addEventListener('click',()=>switchSource(sourceMode.vid));
   camBtn.addEventListener('click',startPresenceCamera);
-  stopBtn.addEventListener('click',stopPresenceCamera);
+  stopBtn.addEventListener('click',()=>stopPresenceCamera());
   videoInput.addEventListener('change',onVideoFileSelected);
+  if(presenceFullscreenBtn){
+    presenceFullscreenBtn.addEventListener('click',async()=>{
+      if(!document.fullscreenElement){
+        await presenceCanvasWrap?.requestFullscreen().catch(()=>{});
+      }else{
+        await document.exitFullscreen().catch(()=>{});
+      }
+    });
+  }
+  document.addEventListener('fullscreenchange',()=>{
+    requestAnimationFrame(resizePresenceCanvas);
+  });
 
   if(window.ResizeObserver && presenceCanvasWrap){
     const presenceResizeObserver=new ResizeObserver(()=>resizePresenceCanvas());
@@ -702,35 +650,28 @@ document.querySelectorAll('.nav-tab').forEach(t=>{
     window.addEventListener('resize',resizePresenceCanvas);
   }
 
-  buildLUT();
   setPresenceColorLabels();
   setPresenceCanvasRatio('16:9');
   resizePresenceCanvas();
   renderPresenceCameraOverlay();
   renderPresenceDrawings();
   switchSource(sourceMode.cam);
-  setPresenceMode('thermal');
-
-  const presenceLayout=presencePage.querySelector('.ab-layout');
-  const presenceStatusbar=presencePage.querySelector('.statusbar');
-  const partnerHost=document.getElementById('partner-presence-host');
-  window.addEventListener('presence-view',event=>{
-    const isPartner=event.detail==='partner';
-    document.querySelectorAll('.presence-only-control').forEach(control=>control.classList.toggle('is-partner-hidden',isPartner));
-    if(isPartner){
-      if(presenceLayout&&partnerHost)partnerHost.appendChild(presenceLayout);
-      if(cameraOverlay)cameraOverlay.style.display='none';
-      if(drawingOverlay)drawingOverlay.style.pointerEvents='none';
-      setPresenceMode('lines');
-    }else{
-      if(presenceLayout&&presenceStatusbar)presencePage.insertBefore(presenceLayout,presenceStatusbar);
-      if(drawingOverlay)drawingOverlay.style.pointerEvents='auto';
-      setPresenceMode('thermal');
-    }
-    resizePresenceCanvas();
-  });
+  // Line mode has no camera/drawing overlay of its own
+  if(cameraOverlay)cameraOverlay.style.display='none';
+  if(drawingOverlay)drawingOverlay.style.pointerEvents='none';
+  setPresenceMode('lines');
+  // the page is display:none until its tab is opened → size the canvas and restart the loop on arrival
+  document.querySelector('.nav-tab[data-tab="partner"]')?.addEventListener('click',()=>requestAnimationFrame(()=>{resizePresenceCanvas();presenceRenderLoop();}));
 
   window.addEventListener('resize', resizePresenceCanvas);
+
+  // Leaving Line Mode for the Artboard tabs → release the camera so they can use it
+  window.addEventListener('tab-leave',e=>{
+    if(!(e.detail.groupChanged && TAB_GROUP[e.detail.from]==='line')) return;
+    if(isPresenceRecording()) stopPresenceRec();      // saves what was recorded so far
+    if(stream) stopPresenceCamera();                  // release the camera for the Artboard tabs
+    else if(sourceLive) video.pause();                // imported video: keep it loaded, just pause
+  });
 })();
 
 // ════════════════════════════════════════════════════
@@ -1038,9 +979,9 @@ document.querySelectorAll('.nav-tab').forEach(t=>{
     {key:'leftFoot',kpNames:['left_ankle'],fallbackNames:['left_knee'],colorId:'ab-color-lfoot',enableId:'ab-enable-lfoot',hexId:'ab-hex-lfoot'},
     {key:'rightFoot',kpNames:['right_ankle'],fallbackNames:['right_knee'],colorId:'ab-color-rfoot',enableId:'ab-enable-rfoot',hexId:'ab-hex-rfoot'}
   ];
-  const abCanvasWrap=document.querySelector('.ab-canvas-wrap');
-  const ratioButtons=Array.from(document.querySelectorAll('.ratio-btn'));
-  const orientationButtons=Array.from(document.querySelectorAll('.ratio-orientation-btn'));
+  const abCanvasWrap=document.querySelector('#tab-artboard .ab-canvas-wrap');
+  const ratioButtons=Array.from(document.querySelectorAll('#tab-artboard .ratio-btn'));
+  const orientationButtons=Array.from(document.querySelectorAll('#tab-artboard .ratio-orientation-btn'));
   const brushStyleButtons=Array.from(document.querySelectorAll('.brush-style-btn'));
   const colorSwatches=Array.from(document.querySelectorAll('.ab-color-swatch'));
   const abBrush=new P5Brush(mCtx);
@@ -1139,10 +1080,6 @@ document.querySelectorAll('.nav-tab').forEach(t=>{
     }
   }
   function abFade(){const fv=parseInt(abFadeSl.value);if(fv<=0)return;mCtx.globalAlpha=fv/500;mCtx.globalCompositeOperation='source-over';mCtx.fillStyle=abBgColor;mCtx.fillRect(0,0,abCanvas.width,abCanvas.height);mCtx.globalAlpha=1;mCtx.globalCompositeOperation='source-over';}
-  function abPosePoint(pose,name,scW,scH,mirror){const kp=abGetKp(pose,name);if(!kp||kp.confidence<AB_CONF_MIN)return null;return{x:(mirror?1-kp.x/scW:kp.x/scW)*abCanvas.width,y:kp.y/scH*abCanvas.height};}
-  function abBlendColor(a,b,alpha){const ar=parseInt(a.slice(1,3),16),ag=parseInt(a.slice(3,5),16),ab=parseInt(a.slice(5,7),16),br=parseInt(b.slice(1,3),16),bg=parseInt(b.slice(3,5),16),bb=parseInt(b.slice(5,7),16);return `rgba(${Math.round((ar+br)/2)},${Math.round((ag+bg)/2)},${Math.round((ab+bb)/2)},${alpha})`;}
-  function abHideCapsule(ctx,a,b,width,color){if(!a||!b)return;const angle=Math.atan2(b.y-a.y,b.x-a.x),dx=Math.cos(angle+Math.PI/2)*width/2,dy=Math.sin(angle+Math.PI/2)*width/2;ctx.beginPath();ctx.moveTo(a.x+dx,a.y+dy);ctx.lineTo(b.x+dx,b.y+dy);ctx.arc(b.x,b.y,width/2,angle+Math.PI/2,angle-Math.PI/2);ctx.lineTo(a.x-dx,a.y-dy);ctx.arc(a.x,a.y,width/2,angle-Math.PI/2,angle+Math.PI/2);ctx.closePath();ctx.fillStyle=color;ctx.fill();}
-  function abHideCircle(ctx,point,radius,color){if(!point)return;ctx.beginPath();ctx.arc(point.x,point.y,radius,0,Math.PI*2);ctx.fillStyle=color;ctx.fill();}
   function abHideStyle(){
     const styles={
       soft:{blur:4,baseAlpha:0.78,overlayAlpha:1,scale:1},
@@ -1153,6 +1090,10 @@ document.querySelectorAll('.nav-tab').forEach(t=>{
     };
     return styles[abBrushStyle]||styles.soft;
   }
+  function abPosePoint(pose,name,scW,scH,mirror){const kp=abGetKp(pose,name);if(!kp||kp.confidence<AB_CONF_MIN)return null;return{x:(mirror?1-kp.x/scW:kp.x/scW)*abCanvas.width,y:kp.y/scH*abCanvas.height};}
+  function abBlendColor(a,b,alpha){const ar=parseInt(a.slice(1,3),16),ag=parseInt(a.slice(3,5),16),ab=parseInt(a.slice(5,7),16),br=parseInt(b.slice(1,3),16),bg=parseInt(b.slice(3,5),16),bb=parseInt(b.slice(5,7),16);return `rgba(${Math.round((ar+br)/2)},${Math.round((ag+bg)/2)},${Math.round((ab+bb)/2)},${alpha})`;}
+  function abHideCapsule(ctx,a,b,width,color){if(!a||!b)return;const angle=Math.atan2(b.y-a.y,b.x-a.x),dx=Math.cos(angle+Math.PI/2)*width/2,dy=Math.sin(angle+Math.PI/2)*width/2;ctx.beginPath();ctx.moveTo(a.x+dx,a.y+dy);ctx.lineTo(b.x+dx,b.y+dy);ctx.arc(b.x,b.y,width/2,angle+Math.PI/2,angle-Math.PI/2);ctx.lineTo(a.x-dx,a.y-dy);ctx.arc(a.x,a.y,width/2,angle-Math.PI/2,angle+Math.PI/2);ctx.closePath();ctx.fillStyle=color;ctx.fill();}
+  function abHideCircle(ctx,point,radius,color){if(!point)return;ctx.beginPath();ctx.arc(point.x,point.y,radius,0,Math.PI*2);ctx.fillStyle=color;ctx.fill();}
   function abPaintHideAndSeek(pose,scW,scH,mirror){
     const ctx=mCtx;
     const head=abPosePoint(pose,'nose',scW,scH,mirror),ls=abPosePoint(pose,'left_shoulder',scW,scH,mirror),rs=abPosePoint(pose,'right_shoulder',scW,scH,mirror),lh=abPosePoint(pose,'left_hip',scW,scH,mirror),rh=abPosePoint(pose,'right_hip',scW,scH,mirror);
@@ -1186,7 +1127,142 @@ document.querySelectorAll('.nav-tab').forEach(t=>{
     if(enabled.rightFoot){abHideCapsule(ctx,rh,rk,legWidth,abHexRgba(colors.rightFoot,0.42));abHideCapsule(ctx,rk,ra,legWidth*0.82,abHexRgba(colors.rightFoot,0.52));abHideCircle(ctx,ra,Math.max(12,shoulderWidth*0.5),abHexRgba(colors.rightFoot,0.52));}
     ctx.restore();
   }
-  function abPrepFrame(vid,sc,sctx){const vw=vid.videoWidth,vh=vid.videoHeight;if(!vw||!vh)return false;const h=Math.round(vh*(AB_TARGET_W/vw));if(sc.width!==AB_TARGET_W||sc.height!==h){sc.width=AB_TARGET_W;sc.height=h;}sctx.drawImage(vid,0,0,AB_TARGET_W,h);return true;}
+  // ══════════════ Tracking pipeline: pose + segmentation + optical flow ══════════════
+  // Pose = identity, segmentation = silhouette / validity, optical flow = per-frame motion.
+  // BodyFusion (tracker.js) merges them; every renderer below only sees the fused skeleton.
+  const AB_POSE_OPTS={modelType:'SINGLEPOSE_THUNDER',enableSmoothing:false,flipped:false}; // our own filtering replaces ml5's
+  const AB_SEG_OPTS={architecture:'MobileNetV1',multiplier:0.75,outputStride:16,quantBytes:2,maskType:'parts',segmentBodyParts:true,flipped:false};
+  const AB_SEG_W=320,AB_TRACK_MS=1000/30;
+  const abSrcSegChk=document.getElementById('ab-src-seg'),abSrcFlowChk=document.getElementById('ab-src-flow'),abFusionStats=document.getElementById('ab-fusion-stats');
+  const abHexRgb=hex=>({r:parseInt(hex.slice(1,3),16),g:parseInt(hex.slice(3,5),16),b:parseInt(hex.slice(5,7),16)});
+  let abPoseModel=null,abPosePromise=null,abSeg=null,abSegPromise=null,abSegFailed=null;
+  // ml5 reports load failures through `.ready` (and callback(undefined,err)) — never treat "callback fired" as success
+  async function abLoadMl5(make){const m=await make();if(m&&m.ready)await m.ready;if(!m||typeof m.detect!=='function')throw new Error('ml5 model has no detect()');return m;}
+  function abEnsurePose(){
+    if(abPoseModel)return Promise.resolve(abPoseModel);
+    if(!abPosePromise)abPosePromise=abLoadMl5(()=>ml5.bodyPose('MoveNet',AB_POSE_OPTS)).then(m=>(abPoseModel=m)).catch(e=>{abPosePromise=null;throw e;});
+    return abPosePromise;
+  }
+  function abEnsureSeg(){
+    if(abSeg)return Promise.resolve(abSeg);
+    if(!abSegPromise)abSegPromise=abLoadMl5(()=>ml5.bodySegmentation('BodyPix',AB_SEG_OPTS)).then(m=>{abSeg=m;abSegFailed=null;return m;}).catch(e=>{abSegPromise=null;abSegFailed=e;console.warn('[tracking] segmentation model failed to load:',e);throw e;});
+    return abSegPromise;
+  }
+  if(abSrcSegChk)abSrcSegChk.addEventListener('change',()=>{abSegFailed=null;if(abSrcSegChk.checked)abEnsureSeg().catch(()=>{});});
+  function abMaskFromResult(r){
+    const img=r&&r.imageData;if(!img||!img.data)return null;
+    const n=img.width*img.height,src=img.data,labels=new Uint8Array(n);
+    for(let i=0;i<n;i++)labels[i]=src[i*4+3]?Math.min(src[i*4],23):255;   // BodyPix: red = part id (0-23), alpha 0 = background
+    return {labels,w:img.width,h:img.height};
+  }
+  const AB_SRC_COLOR={pose:'rgba(255,255,255,.9)',flow:'rgba(80,220,255,.95)',seg:'rgba(255,170,60,.95)',dead:'rgba(255,90,90,.9)'};
+  function abFusionDots(ctx,pose,w,h,sw,sh,mirror){
+    ctx.save();ctx.lineWidth=1.6;
+    pose.keypoints.forEach(k=>{if(!k.visible)return;ctx.beginPath();ctx.arc((mirror?1-k.x/sw:k.x/sw)*w,k.y/sh*h,3.4,0,Math.PI*2);ctx.strokeStyle=AB_SRC_COLOR[k.src]||'#fff';ctx.stroke();});
+    ctx.restore();
+  }
+
+  function abCreatePipeline(cfg){
+    const tr=new BodyFusionLib.BodyFusion();
+    const poseIn=document.createElement('canvas'),poseInCtx=poseIn.getContext('2d');
+    const segIn=document.createElement('canvas'),segInCtx=segIn.getContext('2d');
+    const flowC=document.createElement('canvas'),flowCtx=flowC.getContext('2d',{willReadFrequently:true});
+    let vid=null,raf=null,active=false,session=0,lastT=0,W=0,H=0,gray=null,poseBusy=false,segBusy=false,lastSegFrame=-9;
+    let nPose=0,nSeg=0,lastStat=0,sPose=0,sSeg=0,sOk=0,sTried=0,errMsg='';const warned={};
+    const fail=(kind,e)=>{if(!warned[kind]){console.warn('[tracking] '+kind+' error:',e);warned[kind]=1;}errMsg=kind+': '+((e&&e.message)||e);};
+    function tick(now){
+      raf=requestAnimationFrame(tick);
+      if(!active||!vid||vid.readyState<2)return;
+      if(cfg.skipPaused&&cfg.skipPaused(vid))return;
+      if(now-lastT<AB_TRACK_MS-2)return;lastT=now;
+      if(!abPrepFrame(vid,cfg.frameC,cfg.frameCtx))return;
+      const fc=cfg.frameC;
+      if(fc.width!==W||fc.height!==H){W=fc.width;H=fc.height;tr.setSize(W,H);const fz=tr.flowSize();flowC.width=fz.w;flowC.height=fz.h;gray=new Uint8Array(fz.w*fz.h);}
+      tr.configure({useFlow:abSrcFlowChk?abSrcFlowChk.checked:true,useSeg:abSrcSegChk?abSrcSegChk.checked:true});
+      // 1) optical flow: every frame, cheap, moves all joints
+      let g=null;
+      if(tr.cfg.useFlow){flowCtx.drawImage(fc,0,0,flowC.width,flowC.height);const d=flowCtx.getImageData(0,0,flowC.width,flowC.height).data;for(let i=0,j=0;j<gray.length;i+=4,j++)gray[j]=(d[i]*77+d[i+1]*150+d[i+2]*29)>>8;g=gray;}
+      const fid=tr.stepFlow(g,now),my=session;
+      // 2) pose: as fast as the model runs; its result is matched to frame `fid`, not to "now"
+      if(abPoseModel&&!poseBusy){
+        poseBusy=true;if(poseIn.width!==W||poseIn.height!==H){poseIn.width=W;poseIn.height=H;}poseInCtx.drawImage(fc,0,0);
+        abPoseModel.detect(poseIn).then(poses=>{poseBusy=false;if(!active||my!==session)return;nPose++;if(poses&&poses[0])tr.ingestPose(poses[0],fid,performance.now());}).catch(e=>{poseBusy=false;fail('pose',e);});
+      }
+      // 3) segmentation: every 2nd+ frame, loaded lazily so tracking starts immediately
+      if(tr.cfg.useSeg){
+        if(!abSeg&&!abSegPromise&&!abSegFailed)abEnsureSeg().catch(()=>{});
+        if(abSeg&&!segBusy&&fid-lastSegFrame>=2){
+          segBusy=true;lastSegFrame=fid;const sw=AB_SEG_W,sh=Math.round(H*sw/W);if(segIn.width!==sw||segIn.height!==sh){segIn.width=sw;segIn.height=sh;}segInCtx.drawImage(fc,0,0,sw,sh);
+          abSeg.detect(segIn).then(r=>{segBusy=false;if(!active||my!==session)return;nSeg++;const mk=abMaskFromResult(r);if(mk)tr.ingestMask(mk,fid,performance.now());}).catch(e=>{segBusy=false;fail('segmentation',e);});
+        }
+      }
+      // 4) render the fused skeleton (+ silhouette in Chunks)
+      cfg.render(tr.getPose(now),{tr,W,H,now});
+      if(now-lastStat>500){
+        const dt=(now-lastStat)/1000;lastStat=now;
+        if(abFusionStats){
+          const st=tr.stats,tried=st.flowTried-sTried,ok=st.flowOk-sOk;
+          const segTxt=abSegFailed?'✗ load failed':(!tr.cfg.useSeg?'seg off':(abSeg?((nSeg-sSeg)/dt).toFixed(0)+' fps':'seg loading…'));
+          abFusionStats.textContent='pose '+((nPose-sPose)/dt).toFixed(0)+' fps · seg '+segTxt+' · flow '+(tr.cfg.useFlow?(tried?Math.round(100*ok/tried)+'% locked':'–'):'off')+' · rejected '+st.poseRejected+(errMsg?' · ⚠ '+errMsg:'');
+        }
+        sPose=nPose;sSeg=nSeg;sOk=tr.stats.flowOk;sTried=tr.stats.flowTried;
+      }
+    }
+    async function start(video){
+      stop();vid=video;active=true;const my=++session;tr.reset();W=H=0;errMsg='';nPose=nSeg=sPose=sSeg=0;lastSegFrame=-9;
+      abSetSt('Loading pose model…');
+      try{await abEnsurePose();}catch(e){active=false;console.warn(e);abSetSt('Pose model failed to load: '+((e&&e.message)||e));return;}
+      if(!active||my!==session)return;
+      abSetSt('Tracking active — pose + flow + segmentation fused',true);
+      raf=requestAnimationFrame(tick);
+    }
+    function stop(){active=false;session++;if(raf){cancelAnimationFrame(raf);raf=null;}poseBusy=false;segBusy=false;}
+    return {tr,start,stop,get active(){return active;}};
+  }
+
+  // Chunks painter: colours the real silhouette; pose decides which part each pixel belongs to
+  function abCreateChunkPainter(){
+    const L={src:null,frameId:0,w:0,h:0,cv:[],cx:[],img:[],used:[0,0,0,0,0,0,0],comp:document.createElement('canvas')};
+    const compCtx=L.comp.getContext('2d');
+    const KEYS=['head','torso','hips','leftHand','rightHand','leftFoot','rightFoot'];
+    const ANCH=[['nose'],['left_shoulder','right_shoulder','left_hip','right_hip'],['left_hip','right_hip'],['left_wrist','left_elbow'],['right_wrist','right_elbow'],['left_ankle','left_knee'],['right_ankle','right_knee']];
+    function alloc(w,h){L.w=w;L.h=h;L.comp.width=w;L.comp.height=h;for(let g=0;g<7;g++){const c=document.createElement('canvas');c.width=w;c.height=h;L.cv[g]=c;L.cx[g]=c.getContext('2d');L.img[g]=L.cx[g].createImageData(w,h);}}
+    function build(tr){
+      const m=tr.mask;if(L.w!==m.w||L.h!==m.h)alloc(m.w,m.h);
+      const gmap=tr.buildGroupMap(m);
+      const col=KEYS.map(k=>abHexRgb((k==='torso'||k==='hips')?getHideColor(k):getColor(k)));
+      const on=KEYS.map(k=>(k==='torso'||k==='hips')?isHideEnabled(k):isEnabled(k));
+      const b={r:col[1].r*0.28+col[2].r*0.72,g:col[1].g*0.28+col[2].g*0.72,b:col[1].b*0.28+col[2].b*0.72},A=0.6;
+      L.img.forEach(im=>im.data.fill(0));L.used.fill(0);
+      for(let i=0;i<gmap.length;i++){
+        const g=gmap[i];if(g===255)continue;const d=L.img[g].data,o=i*4,c=col[g];L.used[g]++;
+        if(on[g]){d[o]=b.r+(c.r-b.r)*A;d[o+1]=b.g+(c.g-b.g)*A;d[o+2]=b.b+(c.b-b.b)*A;}else{d[o]=b.r;d[o+1]=b.g;d[o+2]=b.b;}
+        d[o+3]=255;
+      }
+      for(let g=0;g<7;g++)if(L.used[g])L.cx[g].putImageData(L.img[g],0,0);
+      L.src=m;L.frameId=m.frameId;
+    }
+    // returns 'mask' when the silhouette was painted, 'skeleton' when it fell back to capsules
+    function paint(pose,info,mirror){
+      const tr=info.tr;abFade();
+      if(tr.cfg.useSeg&&tr.mask&&tr._maskFresh(info.now)){
+        if(L.src!==tr.mask)build(tr);
+        const hs=abHideStyle(),cw=abCanvas.width,ch=abCanvas.height,k=L.w/tr.W;
+        compCtx.clearRect(0,0,L.w,L.h);
+        // the mask is a few frames old: slide each body part along with its own tracked joints (optical-flow carried)
+        for(let g=0;g<7;g++){if(!L.used[g])continue;const d=tr.displacementSince(L.frameId,ANCH[g]);compCtx.drawImage(L.cv[g],d.dx*k,d.dy*k);}
+        mCtx.save();if(mirror){mCtx.translate(cw,0);mCtx.scale(-1,1);}
+        mCtx.imageSmoothingEnabled=true;mCtx.globalCompositeOperation='source-over';
+        mCtx.filter=`blur(${hs.blur+parseInt(abBrushSl.value,10)*0.2}px)`;   // "Shadow size" slider = softness
+        mCtx.globalAlpha=hs.baseAlpha;mCtx.drawImage(L.comp,0,0,cw,ch);mCtx.restore();
+        return 'mask';
+      }
+      if(pose.visibleCount>0)abPaintHideAndSeek(pose,info.W,info.H,mirror);
+      return 'skeleton';
+    }
+    return {paint,reset(){L.src=null;}};
+  }
+  function abPrepFrame(vid,sc,sctx,tw=AB_TARGET_W){const vw=vid.videoWidth,vh=vid.videoHeight;if(!vw||!vh)return false;const h=Math.round(vh*(tw/vw));if(sc.width!==tw||sc.height!==h){sc.width=tw;sc.height=h;}sctx.drawImage(vid,0,0,tw,h);return true;}
   function abPaint(poses,scW,scH,mirror){
     const cw=abCanvas.width,ch=abCanvas.height,br=parseInt(abBrushSl.value);
     abFade();
@@ -1199,7 +1275,6 @@ document.querySelectorAll('.nav-tab').forEach(t=>{
       return;
     }
     const pose=poses[0];
-    if(abDisplayMode==='hide'){abPaintHideAndSeek(pose,scW,scH,mirror);return;}
     const ls=abGetKp(pose,'left_shoulder'),rs=abGetKp(pose,'right_shoulder');
     const shoulderY=(ls&&rs)?(ls.y+rs.y)/2:(ls?ls.y:(rs?rs.y:null));
     const shoulderCanvasY=shoulderY===null?null:(shoulderY/scH)*ch;
@@ -1285,9 +1360,16 @@ document.querySelectorAll('.nav-tab').forEach(t=>{
   function abSetBrushStyle(style){abBrushStyle=style||'soft';abBrush.setStyle(abBrushStyle);brushStyleButtons.forEach(btn=>btn.classList.toggle('active',btn.dataset.style===abBrushStyle));}
   function abSetBackground(color){abBgColor=color.toLowerCase();const bgHex=document.getElementById('ab-bg-hex');if(bgHex)bgHex.textContent=abBgColor.toUpperCase();const bgInput=document.getElementById('ab-bg-color-input');if(bgInput)bgInput.value=abBgColor;if(abCanvasWrap)abCanvasWrap.style.setProperty('--artboard-bg',abBgColor);colorSwatches.forEach(sw=>sw.classList.toggle('active',sw.dataset.color===abBgColor));abResetTrails();abResetSurface();}
   function abResize(){const p=abCanvas.parentElement,w=p.clientWidth,h=p.clientHeight;[abCanvas,abGhost,abM2Ov,abCamOv].forEach(c=>{c.width=w;c.height=h;});const fp=abPoseOv.parentElement;abPoseOv.width=fp.clientWidth;abPoseOv.height=fp.clientHeight;abResetSurface();}
-  let abBP=null,abDetecting=false,abRafId=null,abActiveVid=null,abActiveMirror=false;
-  async function abInitBP(vid,mirror){if(abRafId){cancelAnimationFrame(abRafId);abRafId=null;}abBP=null;abDetecting=false;abActiveVid=null;abResetTrails();abSetSt('Loading pose model…');abBP=await new Promise(res=>{const bp=ml5.bodyPose('MoveNet',{flipped:false},()=>res(bp));});abActiveVid=vid;abActiveMirror=mirror;abSetSt('Tracking active — move to paint',true);abLoop();}
-  function abLoop(){abRafId=requestAnimationFrame(abLoop);if(!abActiveVid||abActiveVid.readyState<2||abDetecting)return;if(abActiveVid.paused&&abActiveVid!==abWebcamEl)return;if(!abPrepFrame(abActiveVid,abScaleC,abSCtx))return;const sw=abScaleC.width,sh=abScaleC.height;abDetecting=true;abBP.detect(abScaleC,(poses,err)=>{abDetecting=false;if(err)return;abSkeleton(oCtx,poses,abPoseOv.width,abPoseOv.height,sw,sh,abActiveMirror);abPaint(poses,sw,sh,abActiveMirror);abDrawOverlayFrame();});}
+  let abActiveVid=null,abActiveMirror=false;
+  const abChunkMain=abCreateChunkPainter();
+  const abMainPipe=abCreatePipeline({frameC:abScaleC,frameCtx:abSCtx,skipPaused:v=>v.paused&&v!==abWebcamEl,
+    render(pose,info){
+      const mirror=abActiveMirror,arr=pose.visibleCount>0?[pose]:[];
+      abSkeleton(oCtx,arr,abPoseOv.width,abPoseOv.height,info.W,info.H,mirror);abFusionDots(oCtx,pose,abPoseOv.width,abPoseOv.height,info.W,info.H,mirror);
+      if(abDisplayMode==='hide')abChunkMain.paint(pose,info,mirror);else abPaint(arr,info.W,info.H,mirror);
+      abDrawOverlayFrame();
+    }});
+  async function abInitBP(vid,mirror){abResetTrails();abActiveVid=vid;abActiveMirror=mirror;abChunkMain.reset();await abMainPipe.start(vid);}
   const abWebcamEl=document.getElementById('ab-webcam'),abSrcVidEl=document.getElementById('ab-src-video'),abFeedIdle=document.getElementById('ab-feed-idle'),abFeedIdleMsg=document.getElementById('ab-feed-idle-msg'),abVidCtrl=document.getElementById('ab-vid-controls'),abRecOv=document.getElementById('ab-rec-overlay'),abGhostVid=document.getElementById('ab-ghost-video'),abM2VidEl=document.getElementById('ab-m2-vid');
   const abOverlayToggleBtn=document.getElementById('ab-overlay-toggle-btn');
   const abOverlayStatus=document.getElementById('ab-overlay-status');
@@ -1332,7 +1414,15 @@ document.querySelectorAll('.nav-tab').forEach(t=>{
   const abMusicPlayBtn=document.getElementById('ab-music-play-btn');
   const abMusicStopBtn=document.getElementById('ab-music-stop-btn');
   let abAudioCtx=null,abAudioDest=null,abAudioSource=null;
-  window.addEventListener('artboard-display-mode',e=>{abDisplayMode=e.detail==='hide'?'hide':'artboard';const title=document.getElementById('ab-page-title');if(title)title.textContent=abDisplayMode==='hide'?'Hide and Seek':'Artboard';if(abBrushLabel)abBrushLabel.textContent=abDisplayMode==='hide'?'Shadow size':'Size';document.getElementById('ab-brush-display').textContent=abBrushSl.value+'px';abResetTrails();abResetSurface();abSetSt(abDisplayMode==='hide'?'Hide and Seek tracking ready':'Select a source and mode to begin');});
+  // Leaving Artboard/Chunks for Line Mode → release the camera (camera sources only; imported video is untouched)
+  window.addEventListener('tab-leave',e=>{
+    if(!e.detail.groupChanged||TAB_GROUP[e.detail.from]!=='artboard')return;
+    if(abCamStream)abStopCamera();
+    if(abM2Active)abStopM2Cam();
+  });
+  window.addEventListener('artboard-display-mode',e=>{abDisplayMode=e.detail==='hide'?'hide':'artboard';const title=document.getElementById('ab-page-title');if(title)title.textContent=abDisplayMode==='hide'?'Hide and Seek':'Artboard';if(abBrushLabel)abBrushLabel.textContent=abDisplayMode==='hide'?'Shadow size':'Size';document.getElementById('ab-brush-display').textContent=abBrushSl.value+'px';abResetTrails();abResetSurface();abSetSt(abDisplayMode==='hide'?'Hide and Seek tracking ready':'Select a source and mode to begin');
+    abChunkMain.reset();abChunkM2.reset();
+  });
   function abSetMusicStatus(msg){if(abMusicStatus)abMusicStatus.textContent=msg;}
   function abEnsureMusicRouting(){
     if(abAudioCtx) return;
@@ -1371,15 +1461,15 @@ document.querySelectorAll('.nav-tab').forEach(t=>{
   let abCamStream=null,abSrcMode='cam';
   document.getElementById('ab-src-cam-tab').addEventListener('click',()=>{if(abSrcMode==='cam')return;abSrcMode='cam';document.getElementById('ab-src-cam-tab').classList.add('active');document.getElementById('ab-src-vid-tab').classList.remove('active');document.getElementById('ab-cam-start-btn').style.display='inline-flex';document.getElementById('ab-vid-import-btn').style.display='none';abStopSrcVideo();abFeedIdleMsg.textContent='Start camera to paint';});
   document.getElementById('ab-src-vid-tab').addEventListener('click',()=>{if(abSrcMode==='vid')return;abSrcMode='vid';document.getElementById('ab-src-vid-tab').classList.add('active');document.getElementById('ab-src-cam-tab').classList.remove('active');document.getElementById('ab-vid-import-btn').style.display='inline-flex';document.getElementById('ab-cam-start-btn').style.display='none';abStopCamera();abFeedIdleMsg.textContent='Import a video to analyse';});
-  document.getElementById('ab-cam-start-btn').addEventListener('click',async()=>{abSetSt('Requesting camera…');try{abCamStream=await navigator.mediaDevices.getUserMedia({video:{width:640,height:480,facingMode:'user'},audio:false});abWebcamEl.srcObject=abCamStream;abWebcamEl.style.display='block';abPoseOv.style.display='block';abFeedIdle.style.display='none';document.getElementById('ab-cam-start-btn').style.display='none';document.getElementById('ab-cam-stop-btn').style.display='inline-flex';abResize();await abInitBP(abWebcamEl,true);}catch(err){abSetSt('Camera error: '+err.message);}});
+  document.getElementById('ab-cam-start-btn').addEventListener('click',async()=>{abSetSt('Requesting camera…');try{abCamStream=await CameraHub.attach(abWebcamEl);abWebcamEl.style.display='block';abPoseOv.style.display='block';abFeedIdle.style.display='none';document.getElementById('ab-cam-start-btn').style.display='none';document.getElementById('ab-cam-stop-btn').style.display='inline-flex';abResize();await abInitBP(abWebcamEl,true);}catch(err){abSetSt('Camera error: '+err.message);}});
   document.getElementById('ab-cam-stop-btn').addEventListener('click',()=>{abStopCamera();abFeedIdle.style.display='flex';abSetSt('Camera stopped');});
-  function abStopCamera(){if(abRafId){cancelAnimationFrame(abRafId);abRafId=null;}abBP=null;abDetecting=false;abActiveVid=null;if(abCamStream){abCamStream.getTracks().forEach(t=>t.stop());abCamStream=null;}abWebcamEl.srcObject=null;abWebcamEl.style.display='none';abPoseOv.style.display='none';document.getElementById('ab-cam-start-btn').style.display='inline-flex';document.getElementById('ab-cam-stop-btn').style.display='none';abResetTrails();}
+  function abStopCamera(){abMainPipe.stop();abActiveVid=null;if(abCamStream){CameraHub.detach(abWebcamEl);abCamStream=null;}abWebcamEl.srcObject=null;abWebcamEl.style.display='none';abPoseOv.style.display='none';document.getElementById('ab-cam-start-btn').style.display='inline-flex';document.getElementById('ab-cam-stop-btn').style.display='none';abResetTrails();}
   document.getElementById('ab-vid-file-input').addEventListener('change',async e=>{const f=e.target.files[0];if(!f)return;document.getElementById('ab-sv-filename').textContent=f.name.length>28?'…'+f.name.slice(-25):f.name;abStopSrcVideo();abSrcVidEl.src=URL.createObjectURL(f);abSrcVidEl.style.display='block';abFeedIdle.style.display='none';abPoseOv.style.display='block';abVidCtrl.style.display='flex';abResize();await new Promise(res=>{abSrcVidEl.onloadedmetadata=res;});await abInitBP(abSrcVidEl,false);abSrcVidEl.play();abSetSt('Analysing video',true);});
   document.getElementById('ab-sv-play').addEventListener('click',()=>{abSrcVidEl.paused?abSrcVidEl.play():abSrcVidEl.pause();});
   document.getElementById('ab-sv-speed').addEventListener('input',function(){document.getElementById('ab-sv-speed-disp').textContent=parseFloat(this.value).toFixed(1)+'×';abSrcVidEl.playbackRate=parseFloat(this.value);});
   abSrcVidEl.addEventListener('play',()=>{document.getElementById('ab-sv-play-icon').style.display='none';document.getElementById('ab-sv-pause-icon').style.display='block';});
   abSrcVidEl.addEventListener('pause',()=>{document.getElementById('ab-sv-play-icon').style.display='block';document.getElementById('ab-sv-pause-icon').style.display='none';});
-  function abStopSrcVideo(){if(abRafId){cancelAnimationFrame(abRafId);abRafId=null;}abBP=null;abDetecting=false;abActiveVid=null;abSrcVidEl.pause();abSrcVidEl.src='';abSrcVidEl.style.display='none';abPoseOv.style.display='none';abVidCtrl.style.display='none';abResetTrails();}
+  function abStopSrcVideo(){abMainPipe.stop();abActiveVid=null;abSrcVidEl.pause();abSrcVidEl.src='';abSrcVidEl.style.display='none';abPoseOv.style.display='none';abVidCtrl.style.display='none';abResetTrails();}
   document.getElementById('ab-mode1-btn').addEventListener('click',()=>{document.getElementById('ab-mode1-btn').classList.add('active');document.getElementById('ab-mode2-btn').classList.remove('active');document.getElementById('ab-mode1-panel').classList.add('active');document.getElementById('ab-mode2-panel').classList.remove('active');abGhost.style.display='none';abM2Ov.style.display='none';abStopM2Cam();});
   document.getElementById('ab-mode2-btn').addEventListener('click',()=>{document.getElementById('ab-mode2-btn').classList.add('active');document.getElementById('ab-mode1-btn').classList.remove('active');document.getElementById('ab-mode2-panel').classList.add('active');document.getElementById('ab-mode1-panel').classList.remove('active');abGhost.style.display='block';abM2Ov.style.display='block';});
   let abIsRec=false,abMR=null,abRCh=[];
@@ -1394,12 +1484,19 @@ document.querySelectorAll('.nav-tab').forEach(t=>{
   if(abM2FileInput){abM2FileInput.addEventListener('change',e=>{const f=e.target.files[0];if(!f)return;abGhostVid.src=URL.createObjectURL(f);abGhostVid.onloadedmetadata=()=>{abGhostLoaded=true;abGhost.style.display='block';abSetSt('Ghost loaded',true);};});}
   const m2PlayBtn=document.getElementById('ab-m2-play-ghost');
   if(m2PlayBtn){m2PlayBtn.addEventListener('click',()=>{if(!abGhostLoaded)return;if(abGhostVid.paused){abGhostVid.play();m2PlayBtn.textContent='⏸ Pause Ghost';(function ghostTick(){if(!abGhostVid.paused&&!abGhostVid.ended){gCtx.clearRect(0,0,abGhost.width,abGhost.height);gCtx.drawImage(abGhostVid,0,0,abGhost.width,abGhost.height);requestAnimationFrame(ghostTick);}})();}else{abGhostVid.pause();m2PlayBtn.textContent='▶ Play Ghost';}});}
-  let abM2Cam=null,abM2BP=null,abM2Active=false,abM2Raf=null,abM2Det=false;
+  let abM2Cam=null,abM2Active=false;
+  const abChunkM2=abCreateChunkPainter();
+  const abM2Pipe=abCreatePipeline({frameC:abS2C,frameCtx:abS2Ctx,
+    render(pose,info){
+      const arr=pose.visibleCount>0?[pose]:[];
+      abSkeleton(m2Ctx,arr,abM2Ov.width,abM2Ov.height,info.W,info.H,true);abFusionDots(m2Ctx,pose,abM2Ov.width,abM2Ov.height,info.W,info.H,true);
+      if(abDisplayMode==='hide')abChunkM2.paint(pose,info,true);else abPaint(arr,info.W,info.H,true);
+    }});
   const abM2StartBtn=document.getElementById('ab-m2-start-cam-btn');
   const abM2StopBtn=document.getElementById('ab-m2-stop-cam-btn');
   const abM2Status=document.getElementById('ab-m2-cam-status');
-  if(abM2StartBtn){abM2StartBtn.addEventListener('click',async()=>{abSetSt('Starting artboard camera…');try{abM2Cam=await navigator.mediaDevices.getUserMedia({video:{width:640,height:480,facingMode:'user'},audio:false});abM2VidEl.srcObject=abM2Cam;await abM2VidEl.play();abM2Active=true;abM2Ov.style.display='block';abM2StartBtn.style.display='none';if(abM2StopBtn)abM2StopBtn.style.display='inline-flex';if(abM2Status)abM2Status.textContent='● Camera live on artboard';abM2BP=await new Promise(res=>{const bp=ml5.bodyPose('MoveNet',{flipped:false},()=>res(bp));});abSetSt('Artboard camera tracking',true);(function m2Loop(){abM2Raf=requestAnimationFrame(m2Loop);if(!abM2VidEl||abM2VidEl.readyState<2||abM2Det)return;if(!abPrepFrame(abM2VidEl,abS2C,abS2Ctx))return;const sw=abS2C.width,sh=abS2C.height;abM2Det=true;abM2BP.detect(abS2C,(poses,err)=>{abM2Det=false;if(err)return;abSkeleton(m2Ctx,poses,abM2Ov.width,abM2Ov.height,sw,sh,true);abPaint(poses,sw,sh,true);});})();}catch(err){abSetSt('Artboard camera error: '+err.message);}});}
-  function abStopM2Cam(){abM2Active=false;abM2Det=false;if(abM2Raf){cancelAnimationFrame(abM2Raf);abM2Raf=null;}abM2BP=null;if(abM2Cam){abM2Cam.getTracks().forEach(t=>t.stop());abM2Cam=null;}abM2VidEl.srcObject=null;m2Ctx.clearRect(0,0,abM2Ov.width,abM2Ov.height);abM2Ov.style.display='none';if(abM2StartBtn)abM2StartBtn.style.display='inline-flex';if(abM2StopBtn)abM2StopBtn.style.display='none';if(abM2Status)abM2Status.textContent='';}
+  if(abM2StartBtn){abM2StartBtn.addEventListener('click',async()=>{abSetSt('Starting artboard camera…');try{abM2Cam=await CameraHub.attach(abM2VidEl);await abM2VidEl.play();abM2Active=true;abM2Ov.style.display='block';abM2StartBtn.style.display='none';if(abM2StopBtn)abM2StopBtn.style.display='inline-flex';if(abM2Status)abM2Status.textContent='● Camera live on artboard';abChunkM2.reset();await abM2Pipe.start(abM2VidEl);abSetSt('Artboard camera tracking',true);}catch(err){abSetSt('Artboard camera error: '+err.message);}});}
+  function abStopM2Cam(){abM2Active=false;abM2Pipe.stop();if(abM2Cam){CameraHub.detach(abM2VidEl);abM2Cam=null;}abM2VidEl.srcObject=null;m2Ctx.clearRect(0,0,abM2Ov.width,abM2Ov.height);abM2Ov.style.display='none';if(abM2StartBtn)abM2StartBtn.style.display='inline-flex';if(abM2StopBtn)abM2StopBtn.style.display='none';if(abM2Status)abM2Status.textContent='';}
   if(abM2StopBtn){abM2StopBtn.addEventListener('click',()=>{abStopM2Cam();abSetSt('Artboard camera stopped');});}
   const m2Rec=document.getElementById('ab-m2-rec-btn');
   if(m2Rec){m2Rec.addEventListener('click',()=>{if(!abIsRec){abStartRec();m2Rec.classList.add('recording');m2Rec.innerHTML='<span class="record-dot"></span>Stop & Save';abSetSt('Recording follow-along…',true);}else{abStopRec();m2Rec.classList.remove('recording');m2Rec.innerHTML='<span class="record-dot"></span>Record MP4';abSetSt('Saved',true);}});}
@@ -1412,287 +1509,4 @@ document.querySelectorAll('.nav-tab').forEach(t=>{
   abSetOverlayOpacity(40);
   abResize();
   window.addEventListener('resize',abResize);
-})();
-
-// ════════════════════════════════════════════════════
-//  LEARNING STUDIO — ml5 BodyPose
-// ════════════════════════════════════════════════════
-(function(){
-  const LS_TARGET_W=480, CONF_MIN=0.25, GREAT_THR=78, GOOD_THR=52, COMBO_REQ=40;
-  const KP_NAMES=['nose','left_eye','right_eye','left_ear','right_ear','left_shoulder','right_shoulder','left_elbow','right_elbow','left_wrist','right_wrist','left_hip','right_hip','left_knee','right_knee','left_ankle','right_ankle'];
-  const SKEL=[[5,6],[5,7],[7,9],[6,8],[8,10],[5,11],[6,12],[11,12],[11,13],[13,15],[12,14],[14,16],[0,5],[0,6]];
-
-  // Encouraging phrases by score bucket
-  const PHRASES=[
-    {min:0,  max:10,  text:'ON FIRE!'},
-    {min:10, max:20,  text:'You ATE THAT'},
-    {min:20, max:30,  text:'Flow state activated'},
-    {min:30, max:40,  text:'You killed it'},
-    {min:40, max:50,  text:'So much energy!'},
-    {min:50, max:60,  text:"Why are you not Idol yet?"},
-    {min:60, max:70,  text:"Getting there!"},
-    {min:70, max:80,  text:"You're crazy"},
-    {min:80, max:90,  text:'Woooo hoooooo!'},
-    {min:90, max:101, text:'Impressed, impressed.'},
-  ];
-  function getPhrase(score){ return (PHRASES.find(p=>score>=p.min&&score<p.max)||PHRASES[PHRASES.length-1]).text; }
-
-  // Body-part challenges
-  const CHALLENGES=[
-    {id:'larm',  label:'Left Arm',   kpIdxs:[7,9],       doneScore:0, passed:false},
-    {id:'rarm',  label:'Right Arm',  kpIdxs:[8,10],      doneScore:0, passed:false},
-    {id:'torso', label:'Torso',      kpIdxs:[5,6,11,12], doneScore:0, passed:false},
-    {id:'lleg',  label:'Left Leg',   kpIdxs:[13,15],     doneScore:0, passed:false},
-    {id:'rleg',  label:'Right Leg',  kpIdxs:[14,16],     doneScore:0, passed:false},
-    {id:'full',  label:'Full body',  kpIdxs:[5,6,7,8,9,10,11,12,13,14,15,16], doneScore:0, passed:false},
-  ];
-  let activeChallengeIdx=0;
-
-  const challengeListEl=document.getElementById('challenge-list');
-  if(!challengeListEl)return;
-  CHALLENGES.forEach((ch,i)=>{
-    const item=document.createElement('div'); item.className='challenge-item'+(i===0?' active-ch':'');
-    item.id='ch-item-'+ch.id;
-    item.innerHTML=`<div class="ch-icon" id="ch-icon-${ch.id}">${i+1}</div><span class="ch-label">${ch.label}</span><span class="ch-score" id="ch-score-${ch.id}">—</span>`;
-    challengeListEl.appendChild(item);
-  });
-  function updateChallengeUI(){
-    CHALLENGES.forEach((ch,i)=>{
-      const item=document.getElementById('ch-item-'+ch.id);
-      const icon=document.getElementById('ch-icon-'+ch.id);
-      item.className='challenge-item'+(ch.passed?' done-ch':i===activeChallengeIdx?' active-ch':'');
-      icon.textContent=ch.passed?'✓':(i+1);
-      document.getElementById('ch-score-'+ch.id).textContent=ch.passed?Math.round(ch.doneScore)+'%':'—';
-    });
-    const msg=activeChallengeIdx>=CHALLENGES.length?'All challenges complete! 🎉':'Challenge '+(activeChallengeIdx+1)+'/'+CHALLENGES.length+': '+CHALLENGES[activeChallengeIdx].label;
-    document.getElementById('challenge-progress-msg').textContent=msg;
-  }
-  updateChallengeUI();
-  let chHoldFrames=0;
-  const CH_HOLD_FRAMES=60;
-
-  const SCORED_KPS=[{idx:5,name:'L. Shoulder'},{idx:6,name:'R. Shoulder'},{idx:7,name:'L. Elbow'},{idx:8,name:'R. Elbow'},{idx:9,name:'L. Wrist'},{idx:10,name:'R. Wrist'},{idx:11,name:'L. Hip'},{idx:12,name:'R. Hip'},{idx:13,name:'L. Knee'},{idx:14,name:'R. Knee'},{idx:15,name:'L. Ankle'},{idx:16,name:'R. Ankle'}];
-  const KP_PARENT=[null,null,null,null,null,11,12,5,6,7,8,null,null,11,12,13,14];
-
-  const refVideo=document.getElementById('ref-video'),refOverlay=document.getElementById('ref-overlay'),refTrack=document.getElementById('ref-track'),refProg=document.getElementById('ref-prog'),refLoopReg=document.getElementById('ref-loop-region'),refPh=document.getElementById('ref-ph'),refCur=document.getElementById('ref-cur'),refDur=document.getElementById('ref-dur'),refIdle=document.getElementById('ref-idle');
-  const camVideo=document.getElementById('cam-video'),guideOv=document.getElementById('guide-overlay'),userOv=document.getElementById('user-overlay'),matchFlash=document.getElementById('match-flash'),guideCanvas=document.getElementById('ls-guide-canvas');
-  const refScaleC=document.getElementById('ref-scale-c'),camScaleC=document.getElementById('cam-scale-c');
-  const rSCtx=refScaleC.getContext('2d'),cSCtx=camScaleC.getContext('2d'),rOCtx=refOverlay.getContext('2d'),gOCtx=guideOv.getContext('2d'),uOCtx=userOv.getContext('2d'),gdCtx=guideCanvas.getContext('2d');
-  const scoreRingFill=document.getElementById('score-ring-fill'),scoreNum=document.getElementById('score-num'),scorePctLabel=document.getElementById('score-pct-label'),fbBadge=document.getElementById('fb-badge'),statBest=document.getElementById('stat-best'),statAvg=document.getElementById('stat-avg'),statFrames=document.getElementById('stat-frames'),lsSdot=document.getElementById('ls-sdot'),lsStatus=document.getElementById('ls-status');
-
-  let refPose=null,refDetecting=false,refRafId=null,camPose=null,camDetecting=false,camRafId=null,camStream=null,practiceActive=false,lsLoopIn=null,lsLoopOut=null,currentRefPoses=[],currentCamPoses=[],overlayStyle='skeleton',guideOpacity=0.45;
-  let sessionScores=[],sessionCombo=0,sessionBest=0,sessionFrames=0;
-  const kpScores={};
-  SCORED_KPS.forEach(k=>{kpScores[k.idx]=0;});
-
-  // ── bodySegmentation for silhouette ──────────────────────
-  // One shared segmenter instance, lazy-initialised when silhouette mode is first used
-  let bodySeg=null, bodySegReady=false, segDetecting=false;
-  // Off-screen canvas to receive the segmentation mask
-  const segCanvas=document.createElement('canvas'); segCanvas.style.display='none'; document.body.appendChild(segCanvas);
-  const segCtx=segCanvas.getContext('2d');
-  // Coloured overlay canvas composited on top of user camera for silhouette
-  const segOv=document.createElement('canvas'); segOv.style.cssText='position:absolute;inset:0;width:100%;height:100%;pointer-events:none;display:none;';
-  document.getElementById('cam-wrap').appendChild(segOv);
-  const segOvCtx=segOv.getContext('2d');
-
-  async function ensureBodySeg(){
-    if(bodySegReady) return;
-    bodySeg=await new Promise(res=>{
-      const bs=ml5.bodySegmentation('SelfieSegmentation',{maskType:'person'},()=>{
-        bodySegReady=true; res(bs);
-      });
-    });
-  }
-
-  function runSegmentation(videoEl){
-    if(!bodySegReady||segDetecting||!videoEl||videoEl.readyState<2) return;
-    segDetecting=true;
-    bodySeg.detect(videoEl,(results)=>{
-      segDetecting=false;
-      if(!results||!results.mask) return;
-      // Draw mask onto segCanvas
-      const vw=videoEl.videoWidth||640,vh=videoEl.videoHeight||480;
-      if(segCanvas.width!==vw||segCanvas.height!==vh){ segCanvas.width=vw; segCanvas.height=vh; }
-      segCtx.clearRect(0,0,vw,vh);
-      // results.mask is an ImageData or an HTMLCanvasElement from ml5
-      if(results.mask.canvas){
-        segCtx.drawImage(results.mask.canvas,0,0,vw,vh);
-      } else if(results.mask instanceof ImageData){
-        segCtx.putImageData(results.mask,0,0);
-      }
-      // Now composite onto segOv at the display size
-      const ow=segOv.parentElement.clientWidth, oh=segOv.parentElement.clientHeight;
-      if(segOv.width!==ow||segOv.height!==oh){ segOv.width=ow; segOv.height=oh; }
-      segOvCtx.clearRect(0,0,ow,oh);
-      // Save context, flip horizontally (camera is mirrored)
-      segOvCtx.save();
-      segOvCtx.scale(-1,1); segOvCtx.translate(-ow,0);
-      // Draw mask pixels as a coloured silhouette
-      // Use the segCanvas as a clip source — draw it first then use it as mask
-      segOvCtx.globalCompositeOperation='source-over';
-      segOvCtx.drawImage(segCanvas,0,0,ow,oh);
-      // Tint: multiply with fill colour
-      segOvCtx.globalCompositeOperation='source-in';
-      // Color driven by current score
-      const sc=parseFloat(scoreNum.textContent)||0;
-      let fillColor;
-      if(sc>=GREAT_THR)      fillColor='rgba(74,138,74,0.55)';
-      else if(sc>=GOOD_THR)  fillColor='rgba(200,150,42,0.50)';
-      else                   fillColor='rgba(200,200,210,0.40)';
-      segOvCtx.fillStyle=fillColor;
-      segOvCtx.fillRect(0,0,ow,oh);
-      segOvCtx.restore();
-    });
-  }
-
-  const fmt=s=>isNaN(s)||s<0?'0:00':Math.floor(s/60)+':'+String(Math.floor(s%60)).padStart(2,'0');
-  const setSt=(m,a=false)=>{lsStatus.textContent=m;lsSdot.classList.toggle('on',a);};
-  const lerp=(a,b,t)=>a+(b-a)*t;
-
-  function prepFrame(vid,sc,sctx){const vw=vid.videoWidth,vh=vid.videoHeight;if(!vw||!vh)return false;const h=Math.round(vh*(LS_TARGET_W/vw));if(sc.width!==LS_TARGET_W||sc.height!==h){sc.width=LS_TARGET_W;sc.height=h;}sctx.drawImage(vid,0,0,LS_TARGET_W,h);return true;}
-  function extractKPs(poses,scW,scH){if(!poses||!poses.length)return null;const pose=poses[0];return KP_NAMES.map(name=>{const kp=pose[name];if(kp&&kp.confidence>=CONF_MIN)return{x:kp.x/scW,y:kp.y/scH,conf:kp.confidence};const k2=(pose.keypoints||[]).find(k=>k.name===name);if(k2&&k2.confidence>=CONF_MIN)return{x:k2.x/scW,y:k2.y/scH,conf:k2.confidence};return null;});}
-
-  function resizeOv(canvas,parent){canvas.width=parent.clientWidth;canvas.height=parent.clientHeight;}
-  function lsResizeAll(){const rw=document.getElementById('ref-wrap'),cw=document.getElementById('cam-wrap');resizeOv(refOverlay,rw);[guideOv,userOv].forEach(c=>resizeOv(c,cw));const gs=document.getElementById('guide-strip');guideCanvas.width=gs.clientWidth;guideCanvas.height=gs.clientHeight;}
-  window.addEventListener('resize',lsResizeAll);
-
-  function kpPx(kp,cw,ch,mx=false){if(!kp)return null;return{x:(mx?1-kp.x:kp.x)*cw,y:kp.y*ch};}
-
-  function drawHumanSilhouette(ctx,kps,w,h,mirrorX,alpha,color){
-    const p=i=>kpPx(kps[i],w,h,mirrorX);
-    const nose=p(0),lsh=p(5),rsh=p(6),lhip=p(11),rhip=p(12);
-    const lkn=p(13),rkn=p(14),lank=p(15),rank=p(16);
-    const lelb=p(7),relb=p(8),lwri=p(9),rwri=p(10);
-    if(!lsh||!rsh||!lhip||!rhip) return;
-    ctx.save(); ctx.globalAlpha=alpha;
-    const bodyColor=color||'rgba(90,122,90,0.4)';
-    const strokeC=color?color.replace(/[\d.]+\)$/,'0.8)'):'rgba(90,122,90,0.8)';
-    const torsoW=(rsh.x-lsh.x)*0.18;
-    ctx.beginPath();
-    ctx.moveTo(lsh.x,lsh.y);
-    ctx.bezierCurveTo(lsh.x-torsoW,lsh.y+Math.abs(lhip.y-lsh.y)*0.3,lhip.x-torsoW,lhip.y-Math.abs(lhip.y-lsh.y)*0.1,lhip.x,lhip.y);
-    ctx.lineTo(rhip.x,rhip.y);
-    ctx.bezierCurveTo(rhip.x+torsoW,rhip.y-Math.abs(rhip.y-rsh.y)*0.1,rsh.x+torsoW,rsh.y+Math.abs(rsh.y-rhip.y)*0.3,rsh.x,rsh.y);
-    ctx.closePath(); ctx.fillStyle=bodyColor; ctx.fill(); ctx.strokeStyle=strokeC; ctx.lineWidth=2; ctx.stroke();
-    if(nose){const headR=Math.abs(lsh.y-nose.y)*0.45;ctx.beginPath();ctx.arc(nose.x,nose.y,headR,0,Math.PI*2);ctx.fillStyle=bodyColor;ctx.fill();ctx.strokeStyle=strokeC;ctx.lineWidth=2;ctx.stroke();}
-    [[lsh,lelb,lwri],[rsh,relb,rwri]].forEach(([sh,el,wr])=>{if(!sh||!el)return;const armW=Math.abs(rsh.x-lsh.x)*0.06;ctx.beginPath();ctx.moveTo(sh.x-armW,sh.y);if(wr){ctx.bezierCurveTo(el.x-armW,el.y,el.x-armW,el.y,wr.x,wr.y);ctx.lineTo(wr.x+armW*2,wr.y);ctx.bezierCurveTo(el.x+armW,el.y,el.x+armW,el.y,sh.x+armW,sh.y);}else{ctx.bezierCurveTo(el.x-armW,el.y,el.x+armW,el.y,sh.x+armW,sh.y);}ctx.closePath();ctx.fillStyle=bodyColor;ctx.fill();ctx.strokeStyle=strokeC;ctx.lineWidth=1.5;ctx.stroke();});
-    [[lhip,lkn,lank],[rhip,rkn,rank]].forEach(([hip,kn,ank])=>{if(!hip)return;const legW=Math.abs(rhip.x-lhip.x)*0.12;ctx.beginPath();ctx.moveTo(hip.x-legW,hip.y);if(ank){ctx.bezierCurveTo(kn?(kn.x-legW):hip.x-legW,(kn||hip).y,kn?(kn.x-legW):hip.x-legW,(kn||hip).y,ank.x,ank.y);ctx.lineTo(ank.x+legW*2,ank.y);ctx.bezierCurveTo(kn?(kn.x+legW):hip.x+legW,(kn||hip).y,kn?(kn.x+legW):hip.x+legW,(kn||hip).y,hip.x+legW,hip.y);}else if(kn){ctx.bezierCurveTo(kn.x-legW,kn.y,kn.x+legW,kn.y,hip.x+legW,hip.y);}else{ctx.lineTo(hip.x+legW,hip.y+60);ctx.lineTo(hip.x-legW,hip.y+60);}ctx.closePath();ctx.fillStyle=bodyColor;ctx.fill();ctx.strokeStyle=strokeC;ctx.lineWidth=1.5;ctx.stroke();});
-    ctx.restore();
-  }
-
-  function drawSkeleton(ctx,kps,w,h,mirrorX,opts={}){
-    const{lineColor='rgba(255,255,255,0.7)',dotColor='#fff',lineWidth=1.8,dotRadius=4,style='skeleton',alpha=1.0,scoreMap=null}=opts;
-    ctx.save(); ctx.globalAlpha=alpha;
-    if(style==='silhouette'){
-      // If bodySegmentation is active & ready, it draws on segOv canvas separately — just draw skeleton outline on top
-      drawHumanSilhouette(ctx,kps,w,h,mirrorX,alpha*0.6,lineColor.replace(/[\d.]+\)$/,'0.35)'));
-      // Also draw skeleton lines lightly over the silhouette
-      SKEL.forEach(([a,b])=>{const pa=kpPx(kps[a],w,h,mirrorX),pb=kpPx(kps[b],w,h,mirrorX);if(!pa||!pb)return;ctx.strokeStyle=lineColor.replace(/[\d.]+\)$/,'0.5)');ctx.lineWidth=lineWidth*0.7;ctx.lineCap='round';ctx.beginPath();ctx.moveTo(pa.x,pa.y);ctx.lineTo(pb.x,pb.y);ctx.stroke();});
-    } else {
-      SKEL.forEach(([a,b])=>{const pa=kpPx(kps[a],w,h,mirrorX),pb=kpPx(kps[b],w,h,mirrorX);if(!pa||!pb)return;const sc=scoreMap?((scoreMap[a]||0)+(scoreMap[b]||0))/2:null;ctx.strokeStyle=sc!==null?scoreColor(sc,0.8):lineColor;ctx.lineWidth=lineWidth;ctx.lineCap='round';ctx.beginPath();ctx.moveTo(pa.x,pa.y);ctx.lineTo(pb.x,pb.y);ctx.stroke();});
-      kps.forEach((kp,i)=>{const p=kpPx(kp,w,h,mirrorX);if(!p)return;const sc=scoreMap?scoreMap[i]:null;ctx.beginPath();ctx.arc(p.x,p.y,dotRadius,0,Math.PI*2);ctx.fillStyle=sc!==null?scoreColor(sc,1):dotColor;ctx.fill();});
-    }
-    ctx.restore();
-  }
-
-  function scoreColor(sc,alpha=1){if(sc>=GREAT_THR)return`rgba(74,138,74,${alpha})`;if(sc>=GOOD_THR)return`rgba(200,150,42,${alpha})`;return`rgba(138,58,58,${alpha})`;}
-
-  function drawGuideStrip(kps){
-    const w=guideCanvas.width,h=guideCanvas.height;
-    gdCtx.clearRect(0,0,w,h); if(!kps)return;
-    const pts=kps.map(kp=>kp?{x:kp.x,y:kp.y}:null).filter(Boolean); if(!pts.length)return;
-    const xs=pts.map(p=>p.x),ys=pts.map(p=>p.y);
-    const x0=Math.min(...xs)-0.05,y0=Math.min(...ys)-0.05,x1=Math.max(...xs)+0.05,y1=Math.max(...ys)+0.05;
-    const bw=x1-x0||0.01,bh=y1-y0||0.01,scale=Math.min((w*0.85)/bw,(h*0.85)/bh);
-    const ox=(w-(bw*scale))/2-x0*scale,oy=(h-(bh*scale))/2-y0*scale;
-    const mapped=kps.map(kp=>kp?{x:kp.x*scale+ox,y:kp.y*scale+oy}:null);
-    gdCtx.save(); gdCtx.strokeStyle='rgba(42,37,32,0.7)'; gdCtx.lineWidth=1.5; gdCtx.lineCap='round';
-    SKEL.forEach(([a,b])=>{const pa=mapped[a],pb=mapped[b];if(!pa||!pb)return;gdCtx.beginPath();gdCtx.moveTo(pa.x,pa.y);gdCtx.lineTo(pb.x,pb.y);gdCtx.stroke();});
-    mapped.forEach(p=>{if(!p)return;gdCtx.beginPath();gdCtx.arc(p.x,p.y,2.5,0,Math.PI*2);gdCtx.fillStyle='#2a2520';gdCtx.fill();});
-    gdCtx.restore();
-  }
-
-  function getAngle(kps,idx){const par=KP_PARENT[idx];if(par===null||!kps[idx]||!kps[par])return null;return Math.atan2(kps[idx].y-kps[par].y,kps[idx].x-kps[par].x);}
-  function kpSim(refKPs,usrKPs,idx){const ra=getAngle(refKPs,idx),ua=getAngle(usrKPs,idx);if(ra===null||ua===null)return null;let diff=Math.abs(ra-ua);if(diff>Math.PI)diff=2*Math.PI-diff;return Math.max(0,100*(1-diff/Math.PI));}
-  function computeScore(refKPs,usrKPs){let total=0,n=0;const perKP={};SCORED_KPS.forEach(({idx})=>{const s=kpSim(refKPs,usrKPs,idx);if(s!==null){total+=s;n++;perKP[idx]=s;}});return{overall:n>0?total/n:null,perKP};}
-
-  function updateScoreUI(score,perKP){
-    const C=251.3;
-    scoreRingFill.style.strokeDashoffset=C*(1-score/100);
-    scoreRingFill.style.stroke=scoreColor(score,1);
-    scoreNum.textContent=Math.round(score);
-    const phrase=getPhrase(score);
-    let tier=score>=GREAT_THR?'great':score>=GOOD_THR?'good':'miss';
-    fbBadge.className='fb-badge '+tier;
-    fbBadge.textContent=phrase;
-    scorePctLabel.textContent=score>=GREAT_THR?'great match':score>=GOOD_THR?'good match':'keep going';
-    SCORED_KPS.forEach(({idx})=>{const s=perKP[idx]??kpScores[idx];kpScores[idx]=lerp(kpScores[idx],s,0.25);});
-    if(score>=GREAT_THR){matchFlash.style.opacity='1';setTimeout(()=>matchFlash.style.opacity='0',120);}
-    sessionFrames++;sessionScores.push(score);if(score>sessionBest)sessionBest=score;
-    const avg=sessionScores.reduce((a,b)=>a+b,0)/sessionScores.length;
-    statBest.textContent=Math.round(sessionBest)+'%';statAvg.textContent=Math.round(avg)+'%';statFrames.textContent=sessionFrames;
-    if(practiceActive&&activeChallengeIdx<CHALLENGES.length){
-      const ch=CHALLENGES[activeChallengeIdx];
-      const chScore=ch.kpIdxs.map(i=>perKP[i]||0).reduce((a,b)=>a+b,0)/ch.kpIdxs.length;
-      document.getElementById('ch-score-'+ch.id).textContent=Math.round(chScore)+'%';
-      if(chScore>=70){chHoldFrames++;if(chHoldFrames>=CH_HOLD_FRAMES){ch.passed=true;ch.doneScore=chScore;activeChallengeIdx++;chHoldFrames=0;updateChallengeUI();fbBadge.textContent='Challenge complete! 🎉';fbBadge.className='fb-badge great';}}else{chHoldFrames=0;}
-    }
-  }
-
-  SCORED_KPS.forEach(({idx})=>{kpScores[idx]=0;});
-
-  document.getElementById('ref-file-in').addEventListener('change',async e=>{
-    const f=e.target.files[0];if(!f)return;
-    document.getElementById('ref-fname').textContent=f.name.length>26?'…'+f.name.slice(-23):f.name;
-    refVideo.src=URL.createObjectURL(f);refIdle.style.display='none';refVideo.style.display='block';refOverlay.style.display='block';
-    await new Promise(res=>{refVideo.onloadedmetadata=res;});
-    refDur.textContent=fmt(refVideo.duration);
-    document.getElementById('ls-loop-in').max=refVideo.duration;document.getElementById('ls-loop-out').max=refVideo.duration;
-    setSt('Video loaded — select a segment',true);lsResizeAll();await initRefPose();
-  });
-  refTrack.addEventListener('click',e=>{if(!refVideo.duration)return;const r=refTrack.getBoundingClientRect();refVideo.currentTime=Math.max(0,Math.min(1,(e.clientX-r.left)/r.width))*refVideo.duration;});
-  document.getElementById('ref-play-btn').addEventListener('click',()=>{refVideo.paused?refVideo.play():refVideo.pause();});
-  refVideo.addEventListener('play',()=>{document.getElementById('ref-pi').style.display='none';document.getElementById('ref-pau').style.display='block';});
-  refVideo.addEventListener('pause',()=>{document.getElementById('ref-pi').style.display='block';document.getElementById('ref-pau').style.display='none';});
-  document.getElementById('ref-speed').addEventListener('input',function(){document.getElementById('ref-speed-val').textContent=parseFloat(this.value).toFixed(2)+'×';refVideo.playbackRate=parseFloat(this.value);});
-  function updateRefTimeline(){if(!refVideo.duration)return;const p=refVideo.currentTime/refVideo.duration;refProg.style.width=(p*100)+'%';refPh.style.left=(p*100)+'%';refCur.textContent=fmt(refVideo.currentTime);if(lsLoopIn!==null&&lsLoopOut!==null&&practiceActive){if(refVideo.currentTime>=lsLoopOut||refVideo.currentTime<lsLoopIn)refVideo.currentTime=lsLoopIn;}}
-  setInterval(updateRefTimeline,60);
-  document.getElementById('ls-set-in-btn').addEventListener('click',()=>{document.getElementById('ls-loop-in').value=refVideo.currentTime.toFixed(1);checkLsLoop();});
-  document.getElementById('ls-set-out-btn').addEventListener('click',()=>{document.getElementById('ls-loop-out').value=refVideo.currentTime.toFixed(1);checkLsLoop();});
-  ['ls-loop-in','ls-loop-out'].forEach(id=>{document.getElementById(id).addEventListener('input',checkLsLoop);});
-  function checkLsLoop(){const i=parseFloat(document.getElementById('ls-loop-in').value),o=parseFloat(document.getElementById('ls-loop-out').value);const ok=!isNaN(i)&&!isNaN(o)&&i<o;document.getElementById('ls-loop-btn').disabled=!ok;if(ok){document.getElementById('ls-segment-info').textContent=`Segment: ${fmt(i)} → ${fmt(o)} · ${(o-i).toFixed(1)}s`;lsLoopIn=i;lsLoopOut=o;refLoopReg.style.left=(i/refVideo.duration*100)+'%';refLoopReg.style.width=((o-i)/refVideo.duration*100)+'%';refLoopReg.style.display='block';}}
-  document.getElementById('ls-loop-btn').addEventListener('click',()=>{if(lsLoopIn===null||lsLoopOut===null)return;refVideo.currentTime=lsLoopIn;refVideo.play();setSt('Segment active',true);document.getElementById('ls-loop-clear-btn').style.display='inline-flex';document.getElementById('practice-btn').disabled=camStream===null;});
-  document.getElementById('ls-loop-clear-btn').addEventListener('click',()=>{lsLoopIn=null;lsLoopOut=null;refLoopReg.style.display='none';document.getElementById('ls-segment-info').textContent='';document.getElementById('ls-loop-clear-btn').style.display='none';document.getElementById('ls-loop-btn').disabled=true;document.getElementById('ls-loop-in').value='';document.getElementById('ls-loop-out').value='';});
-
-  async function initRefPose(){if(refRafId){cancelAnimationFrame(refRafId);refRafId=null;}refPose=null;refDetecting=false;setSt('Loading pose model…');refPose=await new Promise(res=>{const bp=ml5.bodyPose('MoveNet',{flipped:false},()=>res(bp));});setSt('Reference pose ready',true);refLoop();}
-  function refLoop(){refRafId=requestAnimationFrame(refLoop);if(!refVideo||refVideo.readyState<2||refDetecting||refVideo.paused)return;if(!prepFrame(refVideo,refScaleC,rSCtx))return;const sw=refScaleC.width,sh=refScaleC.height;refDetecting=true;refPose.detect(refScaleC,(poses,err)=>{refDetecting=false;if(err)return;currentRefPoses=poses;const w=refOverlay.width,h=refOverlay.height;rOCtx.clearRect(0,0,w,h);const kps=extractKPs(poses,sw,sh);if(kps)drawSkeleton(rOCtx,kps,w,h,false,{lineColor:'rgba(200,150,42,0.7)',dotColor:'#c8962a',alpha:0.85,style:overlayStyle});drawGuideStrip(kps);if(practiceActive&&kps&&currentCamPoses.length){const camKPs=extractKPs(currentCamPoses,camScaleC.width,camScaleC.height);if(camKPs){const{overall,perKP}=computeScore(kps,camKPs);if(overall!==null)updateScoreUI(overall,perKP);}}});}
-
-  document.getElementById('cam-start-btn').addEventListener('click',async()=>{setSt('Requesting camera…');try{camStream=await navigator.mediaDevices.getUserMedia({video:{width:640,height:480,facingMode:'user'},audio:false});camVideo.srcObject=camStream;camVideo.style.display='block';guideOv.style.display='block';userOv.style.display='block';document.getElementById('cam-idle').style.display='none';document.getElementById('cam-start-btn').style.display='none';document.getElementById('cam-stop-btn').style.display='inline-flex';document.getElementById('practice-btn').disabled=(lsLoopIn===null);lsResizeAll();await initCamPose();setSt('Camera ready',true);}catch(err){setSt('Camera error: '+err.message);}});
-  document.getElementById('cam-stop-btn').addEventListener('click',()=>{stopCam();setSt('Camera stopped');});
-  function stopCam(){if(camRafId){cancelAnimationFrame(camRafId);camRafId=null;}camPose=null;camDetecting=false;if(camStream){camStream.getTracks().forEach(t=>t.stop());camStream=null;}camVideo.srcObject=null;camVideo.style.display='none';guideOv.style.display='none';userOv.style.display='none';segOv.style.display='none';document.getElementById('cam-idle').style.display='flex';document.getElementById('cam-start-btn').style.display='inline-flex';document.getElementById('cam-stop-btn').style.display='none';document.getElementById('practice-btn').disabled=true;practiceActive=false;stopPracticeUI();}
-  async function initCamPose(){if(camRafId){cancelAnimationFrame(camRafId);camRafId=null;}camPose=null;camDetecting=false;setSt('Loading camera pose model…');camPose=await new Promise(res=>{const bp=ml5.bodyPose('MoveNet',{flipped:false},()=>res(bp));});setSt('Camera pose ready',true);camLoop();}
-  function camLoop(){camRafId=requestAnimationFrame(camLoop);if(!camVideo||camVideo.readyState<2||camDetecting)return;if(!prepFrame(camVideo,camScaleC,cSCtx))return;const sw=camScaleC.width,sh=camScaleC.height;camDetecting=true;camPose.detect(camScaleC,(poses,err)=>{camDetecting=false;if(err)return;currentCamPoses=poses;const w=userOv.width,h=userOv.height;uOCtx.clearRect(0,0,w,h);
-    // Run body segmentation for silhouette mode
-    if(overlayStyle==='silhouette'){
-      segOv.style.display='block';
-      ensureBodySeg().then(()=>runSegmentation(camVideo));
-    } else {
-      segOv.style.display='none';
-    }
-    if(currentRefPoses.length){const refKPs=extractKPs(currentRefPoses,refScaleC.width,refScaleC.height);if(refKPs){gOCtx.clearRect(0,0,guideOv.width,guideOv.height);drawSkeleton(gOCtx,refKPs,guideOv.width,guideOv.height,true,{lineColor:`rgba(200,150,42,${guideOpacity})`,dotColor:`rgba(200,150,42,${guideOpacity+0.2})`,alpha:1,style:overlayStyle,lineWidth:2.5,dotRadius:5});}}
-    const camKPs=extractKPs(poses,sw,sh);if(camKPs){const scMap={};if(practiceActive&&currentRefPoses.length){const refKPs=extractKPs(currentRefPoses,refScaleC.width,refScaleC.height);if(refKPs)SCORED_KPS.forEach(({idx})=>{const s=kpSim(refKPs,camKPs,idx);if(s!==null)scMap[idx]=s;});}
-    // In silhouette mode, only draw the skeleton lightly — segOv canvas provides the person mask
-    drawSkeleton(uOCtx,camKPs,w,h,true,{lineColor:'rgba(255,255,255,0.55)',dotColor:'#fff',alpha:overlayStyle==='silhouette'?0.4:1,style:overlayStyle==='silhouette'?'skeleton':overlayStyle,scoreMap:practiceActive?scMap:null,lineWidth:2,dotRadius:4});}});}
-
-  document.getElementById('practice-btn').addEventListener('click',()=>{if(lsLoopIn===null||lsLoopOut===null){setSt('Select a loop segment first');return;}practiceActive=true;refVideo.currentTime=lsLoopIn;refVideo.play();document.getElementById('practice-btn').style.display='none';document.getElementById('practice-stop-btn').style.display='inline-flex';setSt('Practice active — match the pose!',true);});
-  document.getElementById('practice-stop-btn').addEventListener('click',()=>{practiceActive=false;refVideo.pause();stopPracticeUI();setSt('Practice stopped');});
-  function stopPracticeUI(){document.getElementById('practice-btn').style.display='inline-flex';document.getElementById('practice-stop-btn').style.display='none';}
-
-  document.querySelectorAll('.ov-chip').forEach(c=>{c.addEventListener('click',()=>{document.querySelectorAll('.ov-chip').forEach(x=>x.classList.remove('active'));c.classList.add('active');overlayStyle=c.dataset.ov;if(overlayStyle!=='silhouette'){segOv.style.display='none';}});});
-  document.getElementById('guide-opacity').addEventListener('input',function(){guideOpacity=parseInt(this.value)/100;document.getElementById('guide-opacity-val').textContent=this.value+'%';});
-
-  document.getElementById('reset-stats-btn').addEventListener('click',()=>{sessionScores=[];sessionCombo=0;sessionBest=0;sessionFrames=0;scoreNum.textContent='—';scorePctLabel.textContent='waiting for camera';scoreRingFill.style.strokeDashoffset='251.3';fbBadge.className='fb-badge';fbBadge.textContent='—';statBest.textContent='—';statAvg.textContent='—';statFrames.textContent='0';CHALLENGES.forEach(ch=>{ch.passed=false;ch.doneScore=0;});activeChallengeIdx=0;chHoldFrames=0;updateChallengeUI();});
-
-  lsResizeAll();
 })();

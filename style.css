@@ -1,8 +1,8 @@
 
 * { margin:0; padding:0; box-sizing:border-box; }
 :root {
-  --bg:#ece4e4; --bg2:#e4e4e4; --bg3:#f6f4ed;
-  --border:#c8c2b4; --border2:#a09890;
+  --bg:#f6efef; --bg2:#e4e4e4; --bg3:#5f2222;
+  --border:#5a5959; --border2:#5625e9;
   --text:#2a2520; --text2:#6b6560; --text3:#9b9590;
   --accent:#5a7a5a; --accent-lt:#d4e4d4;
   --danger:#8a3a3a; --danger-lt:#f0d4d4;
@@ -127,6 +127,7 @@ input[type="file"] { display:none; }
 #ab-rec-overlay { position:absolute; top:8px; right:8px; font-size:0.58rem; letter-spacing:0.12em; color:var(--danger); background:rgba(255,248,240,0.92); padding:0.2rem 0.5rem; border-radius:2px; border:1px solid var(--danger-lt); display:none; z-index:5; }
 .ab-fullscreen-btn { position:absolute; top:8px; left:8px; z-index:6; display:inline-flex; align-items:center; justify-content:center; width:32px; height:32px; border:1px solid var(--border); border-radius:2px; background:rgba(255,248,240,0.9); color:var(--text); cursor:pointer; }
 .ab-fullscreen-btn:hover { background:var(--bg2); }
+#presence-canvas-wrap:fullscreen { width:100vw; height:100vh; max-height:none; border:0; border-radius:0; aspect-ratio:auto !important; background:var(--artboard-bg, #fff8f0); }
 #ab-rec-overlay.visible { display:block; }
 .ab-card { background:var(--bg2); border:1px solid var(--border); border-radius:4px; padding:0.85rem 1rem; display:flex; flex-direction:column; gap:0.5rem; }
 .ab-card-title { font-size:0.58rem; letter-spacing:0.15em; text-transform:uppercase; color:var(--text3); }
@@ -148,6 +149,7 @@ input[type="file"] { display:none; }
 .brush-style-btn:hover { border-color:var(--border2); color:var(--text); }
 .brush-style-btn.active { background:var(--text); border-color:var(--text); color:var(--bg); }
 .color-row { display:flex; align-items:center; gap:0.6rem; margin-top:0.25rem; }
+.color-row input[type="checkbox"] { cursor:pointer; accent-color:var(--accent); flex-shrink:0; }
 .color-swatch-label { font-size:0.6rem; color:var(--text3); letter-spacing:0.08em; width:5rem; flex-shrink:0; cursor:pointer; }
 input[type="color"] { width:26px; height:26px; border:1px solid var(--border); border-radius:2px; padding:2px; background:var(--bg2); cursor:pointer; flex-shrink:0; }
 .ab-hex-display { font-size:0.6rem; color:var(--text2); letter-spacing:0.04em; font-family:'FrutigerNeueVariable-Roman',monospace; flex:1; }
