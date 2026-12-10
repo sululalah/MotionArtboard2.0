@@ -39,7 +39,32 @@ const CameraHub=(()=>{
 })();
 
 // Which tabs share a page/camera. Moving inside a group keeps the camera running.
-const TAB_GROUP={artboard:'artboard',hide:'artboard',partner:'line'};
+// ════════════════════════════════════════════════════
+//  ARTFIT — one place that decides how big the artboards are
+//  • the drawing resolution is fixed per ratio (independent of the window), so resizing/rotating never wipes or blurs the art
+//  • the on-screen size is pure CSS: the largest box of the chosen ratio that fits the window (see .ab-canvas-wrap)
+// ════════════════════════════════════════════════════
+const ArtFit=(()=>{
+  const REF_LONG=960;                                              // "logical" long side: every brush/px constant is tuned for this
+  const RES={draft:{k:1,name:'Draft'},standard:{k:1.5,name:'Standard'},high:{k:2,name:'High'}};
+  const even=n=>Math.max(2,Math.round(n/2)*2);
+  let key='standard';
+  try{const v=localStorage.getItem('artRes');if(RES[v])key=v;}catch(_){}
+  const listeners=[];
+  const dims=ratio=>{const [w,h]=String(ratio).split(':').map(Number);return (w>=h)?{w:REF_LONG,h:Math.round(REF_LONG*h/w)}:{w:Math.round(REF_LONG*w/h),h:REF_LONG};};
+  const pixels=(ratio,k=key)=>{const l=dims(ratio),s=RES[k].k;return {lw:l.w,lh:l.h,s,w:even(l.w*s),h:even(l.h*s)};};
+  function applyToWrap(wrap,ratio){const [w,h]=String(ratio).split(':').map(Number);if(wrap&&w&&h){wrap.style.setProperty('--rw',w);wrap.style.setProperty('--rh',h);}}
+  function labelSelect(sel,ratio){
+    if(!sel)return;
+    if(!sel.options.length)Object.keys(RES).forEach(k=>sel.add(new Option('',k)));
+    Array.from(sel.options).forEach(o=>{const p=pixels(ratio,o.value);o.textContent=RES[o.value].name+' · '+p.w+'×'+p.h;});
+    sel.value=key;
+  }
+  function set(k){if(!RES[k]||k===key)return;key=k;try{localStorage.setItem('artRes',k);}catch(_){}listeners.forEach(f=>f());}
+  return {pixels,applyToWrap,labelSelect,set,get:()=>key,onChange:f=>listeners.push(f)};
+})();
+
+const TAB_GROUP={artboard:'artboard',partner:'line'};
 
 // ════════════════════════════════════════════════════
 //  TAB SWITCHING
@@ -54,7 +79,6 @@ document.querySelectorAll('.nav-tab').forEach(t=>{
     t.classList.add('active');
     const page=document.getElementById('tab-'+t.dataset.tab)||document.getElementById('tab-artboard');
     page.classList.add('active');
-    window.dispatchEvent(new CustomEvent('artboard-display-mode',{detail:t.dataset.tab==='hide'?'hide':'artboard'}));
   });
 });
 
@@ -169,18 +193,18 @@ document.querySelectorAll('.nav-tab').forEach(t=>{
     }
   }
 
+  const presenceResSel=document.getElementById('presence-res-select');
   function resizePresenceCanvas(){
     if(!canvas) return;
-    const rect=canvas.getBoundingClientRect();
-    const w=rect.width || canvas.clientWidth || 640;
-    const h=rect.height || canvas.clientHeight || 360;
-    const nextW=Math.max(1,Math.floor(w));
-    const nextH=Math.max(1,Math.floor(h));
+    // fixed drawing resolution for the chosen ratio; the on-screen size is handled by CSS
+    const p=ArtFit.pixels(presenceAspectRatio);
+    ArtFit.applyToWrap(presenceCanvasWrap,presenceAspectRatio);
+    ArtFit.labelSelect(presenceResSel,presenceAspectRatio);
     let changed=false;
     [canvas,cameraOverlay,drawingOverlay].forEach(el=>{
-      if(el && (el.width!==nextW || el.height!==nextH)){
-        el.width=nextW;
-        el.height=nextH;
+      if(el && (el.width!==p.w || el.height!==p.h)){
+        el.width=p.w;
+        el.height=p.h;
         changed=true;
       }
     });
@@ -188,6 +212,8 @@ document.querySelectorAll('.nav-tab').forEach(t=>{
     // resizing a canvas wipes it → repaint right away so the artboard never goes blank or stalls
     if(changed){ loopDirty=true; if(!presenceInTick) presenceRenderLoop(); }
   }
+  if(presenceResSel) presenceResSel.addEventListener('change',()=>ArtFit.set(presenceResSel.value));
+  ArtFit.onChange(()=>resizePresenceCanvas());
 
   function getPresenceCoverRect(srcW,srcH,dstW,dstH){
     const scale=Math.max(dstW/srcW,dstH/srcH);
@@ -393,8 +419,7 @@ document.querySelectorAll('.nav-tab').forEach(t=>{
     presenceAspectRatio=ratio;
     const isVertical=['9:16','4:5','5:7','3:4','3:5','2:3'].includes(ratio);
     setPresenceOrientation(isVertical?'vertical':'horizontal');
-    if(presenceCanvasWrap) presenceCanvasWrap.style.aspectRatio=`${w}/${h}`;
-    requestAnimationFrame(resizePresenceCanvas);
+    resizePresenceCanvas();
   }
 
   function switchSource(nextSource){
@@ -643,13 +668,6 @@ document.querySelectorAll('.nav-tab').forEach(t=>{
     requestAnimationFrame(resizePresenceCanvas);
   });
 
-  if(window.ResizeObserver && presenceCanvasWrap){
-    const presenceResizeObserver=new ResizeObserver(()=>resizePresenceCanvas());
-    presenceResizeObserver.observe(presenceCanvasWrap);
-  }else{
-    window.addEventListener('resize',resizePresenceCanvas);
-  }
-
   setPresenceColorLabels();
   setPresenceCanvasRatio('16:9');
   resizePresenceCanvas();
@@ -662,8 +680,6 @@ document.querySelectorAll('.nav-tab').forEach(t=>{
   setPresenceMode('lines');
   // the page is display:none until its tab is opened → size the canvas and restart the loop on arrival
   document.querySelector('.nav-tab[data-tab="partner"]')?.addEventListener('click',()=>requestAnimationFrame(()=>{resizePresenceCanvas();presenceRenderLoop();}));
-
-  window.addEventListener('resize', resizePresenceCanvas);
 
   // Leaving Line Mode for the Artboard tabs → release the camera so they can use it
   window.addEventListener('tab-leave',e=>{
@@ -988,6 +1004,7 @@ document.querySelectorAll('.nav-tab').forEach(t=>{
   const abTrackModeSel=document.getElementById('ab-track-mode');
   const abTrackModeHint=document.getElementById('ab-track-mode-hint');
   let abAspectRatio='4:3';
+  let abLW=960,abLH=720,abS=1.5;   // logical drawing size (what all coordinates/brush sizes use) and the bitmap scale on top of it
   let abBgColor='#fff8f0';
   let abBrushStyle='soft';
   let abDisplayMode='artboard';
@@ -1004,9 +1021,13 @@ document.querySelectorAll('.nav-tab').forEach(t=>{
   document.getElementById('ab-fade-slider').addEventListener('input',function(){document.getElementById('ab-fade-display').textContent=this.value;});
   const abDot=document.getElementById('ab-status-dot'),abTxt=document.getElementById('ab-status-text');
   const abSetSt=(m,a=false)=>{abTxt.textContent=m;abDot.classList.toggle('active',a);};
-  const abTrails={},abPenDown={},abRest={},abTrackState={};
-  AB_PARTS.forEach(p=>{abTrails[p.key]=[];abPenDown[p.key]=false;abRest[p.key]=0;abTrackState[p.key]={last:null,vel:{x:0,y:0},lost:99,anchor:null};});
-  const abResetTrails=()=>AB_PARTS.forEach(p=>{abTrails[p.key]=[];abPenDown[p.key]=false;abRest[p.key]=0;abTrackState[p.key]={last:null,vel:{x:0,y:0},lost:99,anchor:null};});
+  // Lines state is kept per person (Solo = person 0). abBind(id) points the four tables below at that person's state.
+  const abPersonState=new Map();let abFrameNo=0;
+  let abTrails={},abPenDown={},abRest={},abTrackState={};
+  function abNewState(){const o={trails:{},pen:{},rest:{},track:{},seen:abFrameNo};AB_PARTS.forEach(p=>{o.trails[p.key]=[];o.pen[p.key]=false;o.rest[p.key]=0;o.track[p.key]={last:null,vel:{x:0,y:0},lost:99,anchor:null};});return o;}
+  function abBind(id){let o=abPersonState.get(id);if(!o){o=abNewState();abPersonState.set(id,o);}o.seen=abFrameNo;abTrails=o.trails;abPenDown=o.pen;abRest=o.rest;abTrackState=o.track;return o;}
+  const abResetTrails=()=>{abPersonState.clear();abBind(0);};
+  abBind(0);
   function abModeHint(mode){
     if(mode==='responsive')return 'Responsive: quicker reaction with lighter smoothing';
     if(mode==='footPriority')return 'Foot-priority: stronger leg recovery for kicks and jumps';
@@ -1079,7 +1100,7 @@ document.querySelectorAll('.nav-tab').forEach(t=>{
       prev=pt;
     }
   }
-  function abFade(){const fv=parseInt(abFadeSl.value);if(fv<=0)return;mCtx.globalAlpha=fv/500;mCtx.globalCompositeOperation='source-over';mCtx.fillStyle=abBgColor;mCtx.fillRect(0,0,abCanvas.width,abCanvas.height);mCtx.globalAlpha=1;mCtx.globalCompositeOperation='source-over';}
+  function abFade(){const fv=parseInt(abFadeSl.value);if(fv<=0)return;mCtx.globalAlpha=fv/500;mCtx.globalCompositeOperation='source-over';mCtx.fillStyle=abBgColor;mCtx.fillRect(0,0,abLW,abLH);mCtx.globalAlpha=1;mCtx.globalCompositeOperation='source-over';}
   function abHideStyle(){
     const styles={
       soft:{blur:4,baseAlpha:0.78,overlayAlpha:1,scale:1},
@@ -1090,7 +1111,7 @@ document.querySelectorAll('.nav-tab').forEach(t=>{
     };
     return styles[abBrushStyle]||styles.soft;
   }
-  function abPosePoint(pose,name,scW,scH,mirror){const kp=abGetKp(pose,name);if(!kp||kp.confidence<AB_CONF_MIN)return null;return{x:(mirror?1-kp.x/scW:kp.x/scW)*abCanvas.width,y:kp.y/scH*abCanvas.height};}
+  function abPosePoint(pose,name,scW,scH,mirror){const kp=abGetKp(pose,name);if(!kp||kp.confidence<AB_CONF_MIN)return null;return{x:(mirror?1-kp.x/scW:kp.x/scW)*abLW,y:kp.y/scH*abLH};}
   function abBlendColor(a,b,alpha){const ar=parseInt(a.slice(1,3),16),ag=parseInt(a.slice(3,5),16),ab=parseInt(a.slice(5,7),16),br=parseInt(b.slice(1,3),16),bg=parseInt(b.slice(3,5),16),bb=parseInt(b.slice(5,7),16);return `rgba(${Math.round((ar+br)/2)},${Math.round((ag+bg)/2)},${Math.round((ab+bb)/2)},${alpha})`;}
   function abHideCapsule(ctx,a,b,width,color){if(!a||!b)return;const angle=Math.atan2(b.y-a.y,b.x-a.x),dx=Math.cos(angle+Math.PI/2)*width/2,dy=Math.sin(angle+Math.PI/2)*width/2;ctx.beginPath();ctx.moveTo(a.x+dx,a.y+dy);ctx.lineTo(b.x+dx,b.y+dy);ctx.arc(b.x,b.y,width/2,angle+Math.PI/2,angle-Math.PI/2);ctx.lineTo(a.x-dx,a.y-dy);ctx.arc(a.x,a.y,width/2,angle-Math.PI/2,angle+Math.PI/2);ctx.closePath();ctx.fillStyle=color;ctx.fill();}
   function abHideCircle(ctx,point,radius,color){if(!point)return;ctx.beginPath();ctx.arc(point.x,point.y,radius,0,Math.PI*2);ctx.fillStyle=color;ctx.fill();}
@@ -1106,7 +1127,7 @@ document.querySelectorAll('.nav-tab').forEach(t=>{
     const shoulderWidth=Math.max(18,Math.hypot((rs||ls||{x:0}).x-(ls||rs||{x:0}).x,(rs||ls||{y:0}).y-(ls||rs||{y:0}).y)*0.24*shadowScale);
     const legWidth=Math.max(20,shoulderWidth*0.72);
     const baseColor=abBlendColor(colors.torso,colors.hips,0.72);
-    ctx.save();ctx.globalAlpha=hideStyle.baseAlpha;ctx.globalCompositeOperation='source-over';ctx.filter=`blur(${hideStyle.blur}px)`;ctx.strokeStyle=baseColor;ctx.lineCap='round';ctx.lineJoin='round';
+    ctx.save();ctx.globalAlpha=hideStyle.baseAlpha;ctx.globalCompositeOperation='source-over';ctx.filter=`blur(${hideStyle.blur*abS}px)`;ctx.strokeStyle=baseColor;ctx.lineCap='round';ctx.lineJoin='round';
     // Build the whole figure as one connected mass before adding the color washes.
     ctx.lineWidth=shoulderWidth*1.65;ctx.beginPath();
     if(head&&ls)ctx.moveTo(head.x,head.y),ctx.lineTo(ls.x,ls.y);else if(ls)ctx.moveTo(ls.x,ls.y);
@@ -1114,7 +1135,7 @@ document.querySelectorAll('.nav-tab').forEach(t=>{
     ctx.lineWidth=shoulderWidth;[[ls,le,lw],[rs,re,rw],[lh,lk,la],[rh,rk,ra]].forEach(chain=>{ctx.beginPath();chain.filter(Boolean).forEach((point,index)=>index?ctx.lineTo(point.x,point.y):ctx.moveTo(point.x,point.y));ctx.stroke();});
     abHideCircle(ctx,head,Math.max(18,shoulderWidth*0.7),baseColor);
     ctx.restore();
-    ctx.save();ctx.globalAlpha=hideStyle.overlayAlpha;ctx.globalCompositeOperation='source-over';ctx.filter=`blur(${hideStyle.blur}px)`;
+    ctx.save();ctx.globalAlpha=hideStyle.overlayAlpha;ctx.globalCompositeOperation='source-over';ctx.filter=`blur(${hideStyle.blur*abS}px)`;
     if(enabled.head)abHideCircle(ctx,head,Math.max(18,shoulderWidth*0.7),abHexRgba(colors.head,0.48));
     if(enabled.torso){
       abHideCapsule(ctx,ls,lh,shoulderWidth*1.45,abHexRgba(colors.torso,0.5));abHideCapsule(ctx,rs,rh,shoulderWidth*1.45,abHexRgba(colors.torso,0.5));
@@ -1131,14 +1152,22 @@ document.querySelectorAll('.nav-tab').forEach(t=>{
   // Pose = identity, segmentation = silhouette / validity, optical flow = per-frame motion.
   // BodyFusion (tracker.js) merges them; every renderer below only sees the fused skeleton.
   const AB_POSE_OPTS={modelType:'SINGLEPOSE_THUNDER',enableSmoothing:false,flipped:false}; // our own filtering replaces ml5's
+  // Multi: up to 6 people. Our own association (tracker.js) replaces ml5's, so ml5's tracker is off.
+  const AB_POSE_OPTS_MULTI={modelType:'MULTIPOSE_LIGHTNING',enableSmoothing:false,enableTracking:false,minPoseScore:0.25,multiPoseMaxDimension:256,flipped:false};
+  let abPeopleMode=(()=>{try{return localStorage.getItem('abPeople')==='multi'?'multi':'solo';}catch(e){return'solo';}})();
   const AB_SEG_OPTS={architecture:'MobileNetV1',multiplier:0.75,outputStride:16,quantBytes:2,maskType:'parts',segmentBodyParts:true,flipped:false};
   const AB_SEG_W=320,AB_TRACK_MS=1000/30;
   const abSrcSegChk=document.getElementById('ab-src-seg'),abSrcFlowChk=document.getElementById('ab-src-flow'),abFusionStats=document.getElementById('ab-fusion-stats');
   const abHexRgb=hex=>({r:parseInt(hex.slice(1,3),16),g:parseInt(hex.slice(3,5),16),b:parseInt(hex.slice(5,7),16)});
-  let abPoseModel=null,abPosePromise=null,abSeg=null,abSegPromise=null,abSegFailed=null;
+  let abPoseModel=null,abPosePromise=null,abPoseModelM=null,abPosePromiseM=null,abSeg=null,abSegPromise=null,abSegFailed=null;
   // ml5 reports load failures through `.ready` (and callback(undefined,err)) — never treat "callback fired" as success
   async function abLoadMl5(make){const m=await make();if(m&&m.ready)await m.ready;if(!m||typeof m.detect!=='function')throw new Error('ml5 model has no detect()');return m;}
-  function abEnsurePose(){
+  function abEnsurePose(multi){
+    if(multi){
+      if(abPoseModelM)return Promise.resolve(abPoseModelM);
+      if(!abPosePromiseM)abPosePromiseM=abLoadMl5(()=>ml5.bodyPose('MoveNet',AB_POSE_OPTS_MULTI)).then(m=>(abPoseModelM=m)).catch(e=>{abPosePromiseM=null;throw e;});
+      return abPosePromiseM;
+    }
     if(abPoseModel)return Promise.resolve(abPoseModel);
     if(!abPosePromise)abPosePromise=abLoadMl5(()=>ml5.bodyPose('MoveNet',AB_POSE_OPTS)).then(m=>(abPoseModel=m)).catch(e=>{abPosePromise=null;throw e;});
     return abPosePromise;
@@ -1163,7 +1192,7 @@ document.querySelectorAll('.nav-tab').forEach(t=>{
   }
 
   function abCreatePipeline(cfg){
-    const tr=new BodyFusionLib.BodyFusion();
+    let tr=new BodyFusionLib.BodyFusion(),multi=false;
     const poseIn=document.createElement('canvas'),poseInCtx=poseIn.getContext('2d');
     const segIn=document.createElement('canvas'),segInCtx=segIn.getContext('2d');
     const flowC=document.createElement('canvas'),flowCtx=flowC.getContext('2d',{willReadFrequently:true});
@@ -1184,9 +1213,10 @@ document.querySelectorAll('.nav-tab').forEach(t=>{
       if(tr.cfg.useFlow){flowCtx.drawImage(fc,0,0,flowC.width,flowC.height);const d=flowCtx.getImageData(0,0,flowC.width,flowC.height).data;for(let i=0,j=0;j<gray.length;i+=4,j++)gray[j]=(d[i]*77+d[i+1]*150+d[i+2]*29)>>8;g=gray;}
       const fid=tr.stepFlow(g,now),my=session;
       // 2) pose: as fast as the model runs; its result is matched to frame `fid`, not to "now"
-      if(abPoseModel&&!poseBusy){
+      const model=multi?abPoseModelM:abPoseModel;
+      if(model&&!poseBusy){
         poseBusy=true;if(poseIn.width!==W||poseIn.height!==H){poseIn.width=W;poseIn.height=H;}poseInCtx.drawImage(fc,0,0);
-        abPoseModel.detect(poseIn).then(poses=>{poseBusy=false;if(!active||my!==session)return;nPose++;if(poses&&poses[0])tr.ingestPose(poses[0],fid,performance.now());}).catch(e=>{poseBusy=false;fail('pose',e);});
+        model.detect(poseIn).then(poses=>{poseBusy=false;if(!active||my!==session)return;nPose++;if(multi)tr.ingestPoses(poses||[],fid,performance.now());else if(poses&&poses[0])tr.ingestPose(poses[0],fid,performance.now());}).catch(e=>{poseBusy=false;fail('pose',e);});
       }
       // 3) segmentation: every 2nd+ frame, loaded lazily so tracking starts immediately
       if(tr.cfg.useSeg){
@@ -1197,84 +1227,142 @@ document.querySelectorAll('.nav-tab').forEach(t=>{
         }
       }
       // 4) render the fused skeleton (+ silhouette in Chunks)
-      cfg.render(tr.getPose(now),{tr,W,H,now});
+      const people=multi?tr.getPeople(now):[{id:0,pose:tr.getPose(now),tr}];
+      cfg.render(people,{tr,W,H,now,multi});
       if(now-lastStat>500){
         const dt=(now-lastStat)/1000;lastStat=now;
         if(abFusionStats){
           const st=tr.stats,tried=st.flowTried-sTried,ok=st.flowOk-sOk;
           const segTxt=abSegFailed?'✗ load failed':(!tr.cfg.useSeg?'seg off':(abSeg?((nSeg-sSeg)/dt).toFixed(0)+' fps':'seg loading…'));
-          abFusionStats.textContent='pose '+((nPose-sPose)/dt).toFixed(0)+' fps · seg '+segTxt+' · flow '+(tr.cfg.useFlow?(tried?Math.round(100*ok/tried)+'% locked':'–'):'off')+' · rejected '+st.poseRejected+(errMsg?' · ⚠ '+errMsg:'');
+          abFusionStats.textContent='pose '+((nPose-sPose)/dt).toFixed(0)+' fps · seg '+segTxt+' · flow '+(tr.cfg.useFlow?(tried?Math.round(100*ok/tried)+'% locked':'–'):'off')+(multi?' · people '+tr.peopleCount:'')+' · rejected '+st.poseRejected+(errMsg?' · ⚠ '+errMsg:'');
         }
         sPose=nPose;sSeg=nSeg;sOk=tr.stats.flowOk;sTried=tr.stats.flowTried;
       }
     }
     async function start(video){
-      stop();vid=video;active=true;const my=++session;tr.reset();W=H=0;errMsg='';nPose=nSeg=sPose=sSeg=0;lastSegFrame=-9;
-      abSetSt('Loading pose model…');
-      try{await abEnsurePose();}catch(e){active=false;console.warn(e);abSetSt('Pose model failed to load: '+((e&&e.message)||e));return;}
+      stop();vid=video;active=true;const my=++session;
+      multi=abPeopleMode==='multi';tr=multi?new BodyFusionLib.MultiBodyFusion():new BodyFusionLib.BodyFusion();
+      W=H=0;errMsg='';nPose=nSeg=sPose=sSeg=sOk=sTried=0;lastSegFrame=-9;
+      abSetSt(multi?'Loading multi-person model…':'Loading pose model…');
+      try{await abEnsurePose(multi);}catch(e){active=false;console.warn(e);abSetSt((multi?'Multi-person model':'Pose model')+' failed to load: '+((e&&e.message)||e));return;}
       if(!active||my!==session)return;
-      abSetSt('Tracking active — pose + flow + segmentation fused',true);
+      abSetSt(multi?'Tracking active — Multi (up to 6 people)':'Tracking active — pose + flow + segmentation fused',true);
       raf=requestAnimationFrame(tick);
     }
     function stop(){active=false;session++;if(raf){cancelAnimationFrame(raf);raf=null;}poseBusy=false;segBusy=false;}
-    return {tr,start,stop,get active(){return active;}};
+    return {get tr(){return tr;},start,stop,get active(){return active;}};
   }
 
   // Chunks painter: colours the real silhouette; pose decides which part each pixel belongs to
   function abCreateChunkPainter(){
-    const L={src:null,frameId:0,w:0,h:0,cv:[],cx:[],img:[],used:[0,0,0,0,0,0,0],comp:document.createElement('canvas')};
+    const L={src:null,frameId:0,w:0,h:0,cv:[],cx:[],img:[],used:[],owners:[],comp:document.createElement('canvas')};
     const compCtx=L.comp.getContext('2d');
     const KEYS=['head','torso','hips','leftHand','rightHand','leftFoot','rightFoot'];
     const ANCH=[['nose'],['left_shoulder','right_shoulder','left_hip','right_hip'],['left_hip','right_hip'],['left_wrist','left_elbow'],['right_wrist','right_elbow'],['left_ankle','left_knee'],['right_ankle','right_knee']];
-    function alloc(w,h){L.w=w;L.h=h;L.comp.width=w;L.comp.height=h;for(let g=0;g<7;g++){const c=document.createElement('canvas');c.width=w;c.height=h;L.cv[g]=c;L.cx[g]=c.getContext('2d');L.img[g]=L.cx[g].createImageData(w,h);}}
+    // layer index = person slot*7 + part; layers are created the first time a person shows up
+    function alloc(w,h){L.w=w;L.h=h;L.comp.width=w;L.comp.height=h;L.cv=[];L.cx=[];L.img=[];}
+    function layer(i){if(!L.cv[i]){const c=document.createElement('canvas');c.width=L.w;c.height=L.h;L.cv[i]=c;L.cx[i]=c.getContext('2d');L.img[i]=L.cx[i].createImageData(L.w,L.h);}return i;}
+    const info_multi=tr=>!!tr.getPeople;
     function build(tr){
       const m=tr.mask;if(L.w!==m.w||L.h!==m.h)alloc(m.w,m.h);
       const gmap=tr.buildGroupMap(m);
       const col=KEYS.map(k=>abHexRgb((k==='torso'||k==='hips')?getHideColor(k):getColor(k)));
       const on=KEYS.map(k=>(k==='torso'||k==='hips')?isHideEnabled(k):isEnabled(k));
       const b={r:col[1].r*0.28+col[2].r*0.72,g:col[1].g*0.28+col[2].g*0.72,b:col[1].b*0.28+col[2].b*0.72},A=0.6;
-      L.img.forEach(im=>im.data.fill(0));L.used.fill(0);
+      L.img.forEach(im=>im&&im.data.fill(0));L.used=[];
+      L.owners=info_multi(tr)?tr.lastOwners.slice():[tr];
       for(let i=0;i<gmap.length;i++){
-        const g=gmap[i];if(g===255)continue;const d=L.img[g].data,o=i*4,c=col[g];L.used[g]++;
+        const v=gmap[i];if(v===255)continue;const g=v&7,li=layer((v>>3)*7+g),d=L.img[li].data,o=i*4,c=col[g];L.used[li]=(L.used[li]||0)+1;
         if(on[g]){d[o]=b.r+(c.r-b.r)*A;d[o+1]=b.g+(c.g-b.g)*A;d[o+2]=b.b+(c.b-b.b)*A;}else{d[o]=b.r;d[o+1]=b.g;d[o+2]=b.b;}
         d[o+3]=255;
       }
-      for(let g=0;g<7;g++)if(L.used[g])L.cx[g].putImageData(L.img[g],0,0);
+      L.used.forEach((n,li)=>{if(n)L.cx[li].putImageData(L.img[li],0,0);});
       L.src=m;L.frameId=m.frameId;
     }
+    // ── Brush style → how the silhouette's border is drawn (each style has a clearly different edge)
+    const tintC=document.createElement('canvas'),tintX=tintC.getContext('2d');
+    const sprayC=document.createElement('canvas'),sprayX=sprayC.getContext('2d',{willReadFrequently:true});
+    // a copy of the silhouette in a deeper shade of each part's OWN colour (never black)
+    function deepTint(){
+      if(tintC.width!==L.w||tintC.height!==L.h){tintC.width=L.w;tintC.height=L.h;}
+      tintX.globalCompositeOperation='source-over';tintX.clearRect(0,0,L.w,L.h);
+      tintX.filter='brightness(0.7) saturate(1.35)';tintX.drawImage(L.comp,0,0);tintX.filter='none';
+      return tintC;
+    }
+    // a ring around the silhouette: the tinted copy stamped in 8 directions at radius r (behind the fill)
+    function halo(ctx,src,cw,ch,r,alpha){ctx.globalAlpha=alpha;for(let a=0;a<8;a++){const t=a*Math.PI/4;ctx.drawImage(src,Math.cos(t)*r,Math.sin(t)*r,cw,ch);}}
+    function paintChunkStyle(ctx,cw,ch){
+      const st=abBrushStyle,size=parseInt(abBrushSl.value,10),hs=abHideStyle();
+      const bg=abHexRgb(abBgColor.length===7?abBgColor:'#fff8f0'),darkBg=(0.299*bg.r+0.587*bg.g+0.114*bg.b)<115;
+      ctx.imageSmoothingEnabled=true;ctx.globalCompositeOperation='source-over';
+      if(st==='ink'){
+        // crisp, hard-edged flat colour with a thin rim in a deeper shade of the part's own colour
+        ctx.filter='none';halo(ctx,deepTint(),cw,ch,1.2+size*0.04,0.9);
+        ctx.globalAlpha=0.97;ctx.drawImage(L.comp,0,0,cw,ch);
+      }else if(st==='marker'){
+        // felt-tip look: opaque flat colour, hard edge, with a lighter misregistered copy peeking out beside it
+        ctx.filter=`blur(${0.8*abS}px)`;ctx.globalAlpha=0.42;ctx.drawImage(L.comp,5+size*0.12,4+size*0.1,cw,ch);
+        ctx.globalAlpha=0.86;ctx.drawImage(L.comp,0,0,cw,ch);
+      }else if(st==='spray'){
+        // soft overspray haze + a stippled, grainy border that shimmers every frame
+        ctx.filter=`blur(${(8+size*0.25)*abS}px)`;ctx.globalAlpha=0.22;ctx.drawImage(L.comp,0,0,cw,ch);
+        if(sprayC.width!==L.w||sprayC.height!==L.h){sprayC.width=L.w;sprayC.height=L.h;}
+        sprayX.clearRect(0,0,L.w,L.h);sprayX.filter='blur(5px)';sprayX.drawImage(L.comp,0,0);sprayX.filter='none';
+        const im=sprayX.getImageData(0,0,L.w,L.h),d=im.data;
+        for(let i=3;i<d.length;i+=4){const a=d[i];if(a>=250)continue;if(a<36){d[i]=0;continue;}d[i]=Math.random()*255<a?255:0;}   // very faint pixels have noisy un-premultiplied colour → dropped
+        sprayX.putImageData(im,0,0);
+        ctx.filter='none';ctx.imageSmoothingEnabled=false;ctx.globalAlpha=0.92;ctx.drawImage(sprayC,0,0,cw,ch);
+      }else if(st==='watercolor'){
+        // a wide wash plus a shifted second wash that "bleeds"
+        ctx.filter=`blur(${(10+size*0.2)*abS}px)`;ctx.globalAlpha=0.38;ctx.drawImage(L.comp,0,0,cw,ch);
+        ctx.filter=`blur(${6*abS}px)`;ctx.globalAlpha=0.26;ctx.drawImage(L.comp,3+size*0.05,2+size*0.04,cw,ch);
+        ctx.filter=`blur(${3*abS}px)`;ctx.globalAlpha=0.5;ctx.drawImage(L.comp,0,0,cw,ch);
+      }else{
+        // soft: feathered edge (the "Shadow size" slider = softness)
+        ctx.filter=`blur(${(hs.blur+size*0.2)*abS}px)`;ctx.globalAlpha=hs.baseAlpha;ctx.drawImage(L.comp,0,0,cw,ch);
+      }
+    }
     // returns 'mask' when the silhouette was painted, 'skeleton' when it fell back to capsules
-    function paint(pose,info,mirror){
+    function paint(info,mirror){
       const tr=info.tr;abFade();
       if(tr.cfg.useSeg&&tr.mask&&tr._maskFresh(info.now)){
         if(L.src!==tr.mask)build(tr);
-        const hs=abHideStyle(),cw=abCanvas.width,ch=abCanvas.height,k=L.w/tr.W;
+        const cw=abLW,ch=abLH,k=L.w/tr.W;
         compCtx.clearRect(0,0,L.w,L.h);
         // the mask is a few frames old: slide each body part along with its own tracked joints (optical-flow carried)
-        for(let g=0;g<7;g++){if(!L.used[g])continue;const d=tr.displacementSince(L.frameId,ANCH[g]);compCtx.drawImage(L.cv[g],d.dx*k,d.dy*k);}
+        L.used.forEach((n,li)=>{if(!n)return;const ow=L.owners[(li/7)|0];const d=ow?ow.displacementSince(L.frameId,ANCH[li%7]):{dx:0,dy:0};compCtx.drawImage(L.cv[li],d.dx*k,d.dy*k);});
         mCtx.save();if(mirror){mCtx.translate(cw,0);mCtx.scale(-1,1);}
-        mCtx.imageSmoothingEnabled=true;mCtx.globalCompositeOperation='source-over';
-        mCtx.filter=`blur(${hs.blur+parseInt(abBrushSl.value,10)*0.2}px)`;   // "Shadow size" slider = softness
-        mCtx.globalAlpha=hs.baseAlpha;mCtx.drawImage(L.comp,0,0,cw,ch);mCtx.restore();
+        paintChunkStyle(mCtx,cw,ch);mCtx.restore();
         return 'mask';
       }
-      if(pose.visibleCount>0)abPaintHideAndSeek(pose,info.W,info.H,mirror);
+      info.people.forEach(p=>{if(p.pose.visibleCount>0)abPaintHideAndSeek(p.pose,info.W,info.H,mirror);});
       return 'skeleton';
     }
     return {paint,reset(){L.src=null;}};
   }
   function abPrepFrame(vid,sc,sctx,tw=AB_TARGET_W){const vw=vid.videoWidth,vh=vid.videoHeight;if(!vw||!vh)return false;const h=Math.round(vh*(tw/vw));if(sc.width!==tw||sc.height!==h){sc.width=tw;sc.height=h;}sctx.drawImage(vid,0,0,tw,h);return true;}
-  function abPaint(poses,scW,scH,mirror){
-    const cw=abCanvas.width,ch=abCanvas.height,br=parseInt(abBrushSl.value);
-    abFade();
-    if(!poses||!poses.length){
-      AB_PARTS.forEach(p=>{
-        const st=abTrackState[p.key];
-        st.lost=Math.min(st.lost+1,99);
-        abRest[p.key]=Math.min(abRest[p.key]+0.5,14);
-      });
-      return;
-    }
-    const pose=poses[0];
+  // people = [{id,pose}] — everybody currently visible. Fade once per frame, then every person paints with their own pen state.
+  function abPaint(people,scW,scH,mirror){
+    abFade();abFrameNo++;
+    const present=new Set();
+    (people||[]).forEach(p=>{present.add(p.id);abBind(p.id);abPaintOne(p.pose,scW,scH,mirror);});
+    abPersonState.forEach((o,id)=>{
+      if(present.has(id))return;
+      if(abFrameNo-o.seen>120){abPersonState.delete(id);return;}
+      const seen=o.seen;abBind(id);o.seen=seen;abPaintLost();    // person left the picture: let their pens lift (seen stays old so the state is pruned later)
+    });
+    if(!abPersonState.size)abBind(0);
+  }
+  function abPaintLost(){
+    AB_PARTS.forEach(p=>{
+      const st=abTrackState[p.key];
+      st.lost=Math.min(st.lost+1,99);
+      if(st.lost>8){st.last=null;if(abPenDown[p.key]){abPenDown[p.key]=false;abTrails[p.key]=[];}}
+      abRest[p.key]=Math.min(abRest[p.key]+0.5,14);
+    });
+  }
+  function abPaintOne(pose,scW,scH,mirror){
+    const cw=abLW,ch=abLH,br=parseInt(abBrushSl.value);
     const ls=abGetKp(pose,'left_shoulder'),rs=abGetKp(pose,'right_shoulder');
     const shoulderY=(ls&&rs)?(ls.y+rs.y)/2:(ls?ls.y:(rs?rs.y:null));
     const shoulderCanvasY=shoulderY===null?null:(shoulderY/scH)*ch;
@@ -1345,8 +1433,8 @@ document.querySelectorAll('.nav-tab').forEach(t=>{
   }
   const AB_SKEL=[['left_shoulder','right_shoulder'],['left_shoulder','left_elbow'],['left_elbow','left_wrist'],['right_shoulder','right_elbow'],['right_elbow','right_wrist'],['left_shoulder','left_hip'],['right_shoulder','right_hip'],['left_hip','right_hip'],['left_hip','left_knee'],['left_knee','left_ankle'],['right_hip','right_knee'],['right_knee','right_ankle'],['nose','left_shoulder'],['nose','right_shoulder']];
   const AB_KPS=['nose','left_wrist','right_wrist','left_ankle','right_ankle'];
-  function abSkeleton(ctx,poses,w,h,scW,scH,mirror){ctx.clearRect(0,0,w,h);if(!poses||!poses.length)return;const pose=poses[0],tx=x=>(mirror?1-x/scW:x/scW)*w,ty=y=>y/scH*h;ctx.strokeStyle='rgba(255,255,255,0.28)';ctx.lineWidth=1.3;AB_SKEL.forEach(([a,b])=>{const ka=pose[a],kb=pose[b];if(!ka||!kb||ka.confidence<0.3||kb.confidence<0.3)return;ctx.beginPath();ctx.moveTo(tx(ka.x),ty(ka.y));ctx.lineTo(tx(kb.x),ty(kb.y));ctx.stroke();});(pose.keypoints||[]).forEach(kp=>{if(kp.confidence<0.3)return;ctx.beginPath();ctx.arc(tx(kp.x),ty(kp.y),2.5,0,Math.PI*2);ctx.fillStyle='rgba(255,255,255,0.35)';ctx.fill();});AB_KPS.forEach(name=>{const kp=pose[name];if(!kp||kp.confidence<AB_CONF_MIN)return;const pd=AB_PARTS.find(p=>p.kpNames.includes(name));if(pd&&!isEnabled(pd.key))return;ctx.beginPath();ctx.arc(tx(kp.x),ty(kp.y),5,0,Math.PI*2);ctx.fillStyle=pd?getColor(pd.key):'#fff';ctx.fill();});}
-  function abResetSurface(){const w=abCanvas.width||abCanvasWrap?.clientWidth||640;const h=abCanvas.height||abCanvasWrap?.clientHeight||480;mCtx.clearRect(0,0,w,h);mCtx.fillStyle=abBgColor;mCtx.fillRect(0,0,w,h);gCtx.clearRect(0,0,abGhost.width,abGhost.height);m2Ctx.clearRect(0,0,abM2Ov.width,abM2Ov.height);oCtx.clearRect(0,0,abPoseOv.width,abPoseOv.height);camOvCtx.clearRect(0,0,abCamOv.width,abCamOv.height);} 
+  function abSkeleton(ctx,poses,w,h,scW,scH,mirror){ctx.clearRect(0,0,w,h);if(!poses||!poses.length)return;const tx=x=>(mirror?1-x/scW:x/scW)*w,ty=y=>y/scH*h;poses.forEach(pose=>{ctx.strokeStyle='rgba(255,255,255,0.28)';ctx.lineWidth=1.3;AB_SKEL.forEach(([a,b])=>{const ka=pose[a],kb=pose[b];if(!ka||!kb||ka.confidence<0.3||kb.confidence<0.3)return;ctx.beginPath();ctx.moveTo(tx(ka.x),ty(ka.y));ctx.lineTo(tx(kb.x),ty(kb.y));ctx.stroke();});(pose.keypoints||[]).forEach(kp=>{if(kp.confidence<0.3)return;ctx.beginPath();ctx.arc(tx(kp.x),ty(kp.y),2.5,0,Math.PI*2);ctx.fillStyle='rgba(255,255,255,0.35)';ctx.fill();});AB_KPS.forEach(name=>{const kp=pose[name];if(!kp||kp.confidence<AB_CONF_MIN)return;const pd=AB_PARTS.find(p=>p.kpNames.includes(name));if(pd&&!isEnabled(pd.key))return;ctx.beginPath();ctx.arc(tx(kp.x),ty(kp.y),5,0,Math.PI*2);ctx.fillStyle=pd?getColor(pd.key):'#fff';ctx.fill();});});}
+  function abResetSurface(){const w=abLW,h=abLH;mCtx.clearRect(0,0,w,h);mCtx.fillStyle=abBgColor;mCtx.fillRect(0,0,w,h);gCtx.clearRect(0,0,abGhost.width,abGhost.height);m2Ctx.clearRect(0,0,abM2Ov.width,abM2Ov.height);oCtx.clearRect(0,0,abPoseOv.width,abPoseOv.height);camOvCtx.clearRect(0,0,abCamOv.width,abCamOv.height);}
   function abSetOrientation(orientation){
     const next = orientation || 'horizontal';
     orientationButtons.forEach(btn=>btn.classList.toggle('active', btn.dataset.orientation===next));
@@ -1356,17 +1444,53 @@ document.querySelectorAll('.nav-tab').forEach(t=>{
       btn.classList.toggle('active', matches && btn.dataset.ratio === abAspectRatio);
     });
   }
-  function abSetAspectRatio(ratio){const [w,h]=ratio.split(':').map(Number);if(!w||!h)return;abAspectRatio=ratio;const isVertical=['9:16','4:5','5:7','3:4','3:5','2:3'].includes(ratio);abSetOrientation(isVertical?'vertical':'horizontal');if(abCanvasWrap)abCanvasWrap.style.aspectRatio=`${w}/${h}`;ratioButtons.forEach(btn=>btn.classList.toggle('active',btn.dataset.ratio===ratio && btn.dataset.orientation=== (isVertical?'vertical':'horizontal')));abResetTrails();abResetSurface();}
+  function abSetAspectRatio(ratio){const [w,h]=ratio.split(':').map(Number);if(!w||!h)return;abAspectRatio=ratio;const isVertical=['9:16','4:5','5:7','3:4','3:5','2:3'].includes(ratio);abSetOrientation(isVertical?'vertical':'horizontal');ratioButtons.forEach(btn=>btn.classList.toggle('active',btn.dataset.ratio===ratio && btn.dataset.orientation=== (isVertical?'vertical':'horizontal')));abResetTrails();abApplySize(false);}
   function abSetBrushStyle(style){abBrushStyle=style||'soft';abBrush.setStyle(abBrushStyle);brushStyleButtons.forEach(btn=>btn.classList.toggle('active',btn.dataset.style===abBrushStyle));}
   function abSetBackground(color){abBgColor=color.toLowerCase();const bgHex=document.getElementById('ab-bg-hex');if(bgHex)bgHex.textContent=abBgColor.toUpperCase();const bgInput=document.getElementById('ab-bg-color-input');if(bgInput)bgInput.value=abBgColor;if(abCanvasWrap)abCanvasWrap.style.setProperty('--artboard-bg',abBgColor);colorSwatches.forEach(sw=>sw.classList.toggle('active',sw.dataset.color===abBgColor));abResetTrails();abResetSurface();}
-  function abResize(){const p=abCanvas.parentElement,w=p.clientWidth,h=p.clientHeight;[abCanvas,abGhost,abM2Ov,abCamOv].forEach(c=>{c.width=w;c.height=h;});const fp=abPoseOv.parentElement;abPoseOv.width=fp.clientWidth;abPoseOv.height=fp.clientHeight;abResetSurface();}
+  // Drawing size is fixed per ratio/resolution — NOT tied to the window, so rotating or resizing never wipes the artboard.
+  function abApplySize(keep){
+    const p=ArtFit.pixels(abAspectRatio);
+    let snap=null;
+    if(keep&&abCanvas.width>0){snap=document.createElement('canvas');snap.width=abCanvas.width;snap.height=abCanvas.height;snap.getContext('2d').drawImage(abCanvas,0,0);}
+    abLW=p.lw;abLH=p.lh;abS=p.s;
+    abCanvas.width=p.w;abCanvas.height=p.h;
+    mCtx.setTransform(p.s,0,0,p.s,0,0);                      // everything below draws in logical units, the bitmap is just sharper
+    [abGhost,abM2Ov,abCamOv].forEach(c=>{c.width=p.lw;c.height=p.lh;});   // display-only overlays stay light
+    ArtFit.applyToWrap(abCanvasWrap,abAspectRatio);
+    ArtFit.labelSelect(abResSel,abAspectRatio);
+    abResetSurface();
+    if(snap)mCtx.drawImage(snap,0,0,abLW,abLH);              // a resolution change keeps what was already painted
+  }
+  const abResSel=document.getElementById('ab-res-select');
+  if(abResSel)abResSel.addEventListener('change',()=>ArtFit.set(abResSel.value));
+  ArtFit.onChange(()=>abApplySize(true));
+  function abResize(){const fp=abPoseOv.parentElement;abPoseOv.width=fp.clientWidth;abPoseOv.height=fp.clientHeight;}
   let abActiveVid=null,abActiveMirror=false;
   const abChunkMain=abCreateChunkPainter();
+  const abSetVisual=m=>window.dispatchEvent(new CustomEvent('artboard-display-mode',{detail:m}));
+  // Solo = 1 dancer, Thunder model (most accurate) · Multi = up to 6 dancers, MultiPose model, each tracked and painted separately
+  const abPeopleBtns={solo:document.getElementById('ab-people-solo'),multi:document.getElementById('ab-people-multi')};
+  const abPeopleHint=document.getElementById('ab-people-hint');
+  function abSetPeople(mode,restart=true){
+    mode=mode==='multi'?'multi':'solo';
+    const changed=mode!==abPeopleMode;abPeopleMode=mode;
+    try{localStorage.setItem('abPeople',mode);}catch(e){}
+    Object.keys(abPeopleBtns).forEach(k=>abPeopleBtns[k]&&abPeopleBtns[k].classList.toggle('active',k===mode));
+    if(abPeopleHint)abPeopleHint.textContent=mode==='multi'?'Multi: up to 6 dancers, each tracked and painted on their own. Slightly less precise than Solo.':'Solo: most accurate — one dancer, every joint followed with pose + segmentation + flow.';
+    if(!changed||!restart)return;
+    // a running tracker is rebuilt for the new mode; the canvas is not cleared
+    if(abMainPipe.active&&abActiveVid)abInitBP(abActiveVid,abActiveMirror);
+    if(abM2Pipe.active){abChunkM2.reset();abResetTrails();abM2Pipe.start(abM2VidEl);}
+  }
+  Object.keys(abPeopleBtns).forEach(k=>abPeopleBtns[k]&&abPeopleBtns[k].addEventListener('click',()=>abSetPeople(k)));
+  document.getElementById('ab-visual-lines').addEventListener('click',()=>abSetVisual('artboard'));
+  document.getElementById('ab-visual-chunks').addEventListener('click',()=>abSetVisual('hide'));
   const abMainPipe=abCreatePipeline({frameC:abScaleC,frameCtx:abSCtx,skipPaused:v=>v.paused&&v!==abWebcamEl,
-    render(pose,info){
-      const mirror=abActiveMirror,arr=pose.visibleCount>0?[pose]:[];
-      abSkeleton(oCtx,arr,abPoseOv.width,abPoseOv.height,info.W,info.H,mirror);abFusionDots(oCtx,pose,abPoseOv.width,abPoseOv.height,info.W,info.H,mirror);
-      if(abDisplayMode==='hide')abChunkMain.paint(pose,info,mirror);else abPaint(arr,info.W,info.H,mirror);
+    render(people,info){
+      const mirror=abActiveMirror,vis=people.filter(p=>p.pose.visibleCount>0);
+      info.people=vis;
+      abSkeleton(oCtx,vis.map(p=>p.pose),abPoseOv.width,abPoseOv.height,info.W,info.H,mirror);vis.forEach(p=>abFusionDots(oCtx,p.pose,abPoseOv.width,abPoseOv.height,info.W,info.H,mirror));
+      if(abDisplayMode==='hide')abChunkMain.paint(info,mirror);else abPaint(vis,info.W,info.H,mirror);
       abDrawOverlayFrame();
     }});
   async function abInitBP(vid,mirror){abResetTrails();abActiveVid=vid;abActiveMirror=mirror;abChunkMain.reset();await abMainPipe.start(vid);}
@@ -1420,7 +1544,8 @@ document.querySelectorAll('.nav-tab').forEach(t=>{
     if(abCamStream)abStopCamera();
     if(abM2Active)abStopM2Cam();
   });
-  window.addEventListener('artboard-display-mode',e=>{abDisplayMode=e.detail==='hide'?'hide':'artboard';const title=document.getElementById('ab-page-title');if(title)title.textContent=abDisplayMode==='hide'?'Hide and Seek':'Artboard';if(abBrushLabel)abBrushLabel.textContent=abDisplayMode==='hide'?'Shadow size':'Size';document.getElementById('ab-brush-display').textContent=abBrushSl.value+'px';abResetTrails();abResetSurface();abSetSt(abDisplayMode==='hide'?'Hide and Seek tracking ready':'Select a source and mode to begin');
+  window.addEventListener('artboard-display-mode',e=>{abDisplayMode=e.detail==='hide'?'hide':'artboard';const title=document.getElementById('ab-page-title');if(title)title.textContent=abDisplayMode==='hide'?'Artboard · Chunks':'Artboard · Lines';if(abBrushLabel)abBrushLabel.textContent=abDisplayMode==='hide'?'Shadow size':'Size';document.getElementById('ab-brush-display').textContent=abBrushSl.value+'px';abResetTrails();   /* the canvas is deliberately NOT cleared: switching Lines/Chunks layers the two drawings */
+    document.getElementById('ab-visual-lines')?.classList.toggle('active',abDisplayMode!=='hide');document.getElementById('ab-visual-chunks')?.classList.toggle('active',abDisplayMode==='hide');abSetSt(abDisplayMode==='hide'?'Chunks view':'Lines view',abCamStream!==null||abActiveVid!==null);
     abChunkMain.reset();abChunkM2.reset();
   });
   function abSetMusicStatus(msg){if(abMusicStatus)abMusicStatus.textContent=msg;}
@@ -1487,11 +1612,13 @@ document.querySelectorAll('.nav-tab').forEach(t=>{
   let abM2Cam=null,abM2Active=false;
   const abChunkM2=abCreateChunkPainter();
   const abM2Pipe=abCreatePipeline({frameC:abS2C,frameCtx:abS2Ctx,
-    render(pose,info){
-      const arr=pose.visibleCount>0?[pose]:[];
-      abSkeleton(m2Ctx,arr,abM2Ov.width,abM2Ov.height,info.W,info.H,true);abFusionDots(m2Ctx,pose,abM2Ov.width,abM2Ov.height,info.W,info.H,true);
-      if(abDisplayMode==='hide')abChunkM2.paint(pose,info,true);else abPaint(arr,info.W,info.H,true);
+    render(people,info){
+      const vis=people.filter(p=>p.pose.visibleCount>0);
+      info.people=vis;
+      abSkeleton(m2Ctx,vis.map(p=>p.pose),abM2Ov.width,abM2Ov.height,info.W,info.H,true);vis.forEach(p=>abFusionDots(m2Ctx,p.pose,abM2Ov.width,abM2Ov.height,info.W,info.H,true));
+      if(abDisplayMode==='hide')abChunkM2.paint(info,true);else abPaint(vis,info.W,info.H,true);
     }});
+  abSetPeople(abPeopleMode,false);
   const abM2StartBtn=document.getElementById('ab-m2-start-cam-btn');
   const abM2StopBtn=document.getElementById('ab-m2-stop-cam-btn');
   const abM2Status=document.getElementById('ab-m2-cam-status');

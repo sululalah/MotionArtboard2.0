@@ -12,13 +12,13 @@
 body { font-family:'FrutigerNeueVariable-Roman',monospace; background:var(--bg); color:var(--text); min-height:100vh; display:flex; flex-direction:column; align-items:center; padding:1.5rem 1rem 2rem; }
 
 /* ── Nav ── */
-.nav { width:100%; max-width:1300px; display:flex; align-items:flex-end; }
+.nav { width:100%; max-width:min(96vw, 2400px); display:flex; align-items:flex-end; }
 .nav-tab { padding:0.6rem 1.4rem; font-family:'FrutigerNeueVariable-Roman',monospace; font-size:0.68rem; letter-spacing:0.14em; text-transform:uppercase; cursor:pointer; border:1px solid var(--border); background:var(--bg3); color:var(--text3); border-bottom:none; border-radius:3px 3px 0 0; transition:all 0.15s; position:relative; top:1px; }
 .nav-tab:hover { color:var(--text2); background:var(--bg2); }
 .nav-tab.active { background:var(--bg); color:var(--text); z-index:2; }
 
 /* ── Page ── */
-.page { width:100%; max-width:1300px; border:1px solid var(--border); border-radius:0 4px 4px 4px; background:var(--bg); display:none; flex-direction:column; gap:1rem; padding:1.25rem; }
+.page { width:100%; max-width:min(96vw, 2400px); border:1px solid var(--border); border-radius:0 4px 4px 4px; background:var(--bg); display:none; flex-direction:column; gap:1rem; padding:1.25rem; }
 .page.active { display:flex; }
 
 /* ── Shared controls ── */
@@ -115,7 +115,13 @@ input[type="file"] { display:none; }
 .ab-cam-wrap { width:100%; aspect-ratio:4/3; background:var(--ink); border:1px solid var(--border); border-radius:4px; overflow:hidden; position:relative; }
 .ab-feed-idle { position:absolute; inset:0; display:flex; flex-direction:column; align-items:center; justify-content:center; gap:0.75rem; }
 .ab-feed-idle p { font-size:0.7rem; color:#666; letter-spacing:0.08em; text-transform:uppercase; }
-.ab-canvas-wrap { position:relative; aspect-ratio:4/3; border-radius:4px; overflow:hidden; border:1px solid var(--border); background:var(--artboard-bg, #fff8f0); }
+/* Artboard fitting: --rw/--rh come from the chosen ratio (set by script.js). The artboard is the largest box of that ratio that fits the
+   window — limited by the available width AND the available height (--art-chrome = nav, labels and buttons around it). */
+.ab-canvas-wrap { --rw:4; --rh:3; --art-chrome:12.5rem; position:relative; aspect-ratio:var(--rw) / var(--rh);
+  width:min(100%, calc((100vh - var(--art-chrome)) * var(--rw) / var(--rh)));
+  width:min(100%, calc((100dvh - var(--art-chrome)) * var(--rw) / var(--rh)));
+  min-width:min(100%, 240px); margin-inline:auto;
+  border-radius:4px; overflow:hidden; border:1px solid var(--border); background:var(--artboard-bg, #fff8f0); }
 #ab-canvas { width:100%; height:100%; display:block; }
 #ab-ghost-canvas { position:absolute; inset:0; width:100%; height:100%; pointer-events:none; opacity:0.32; display:none; }
 #ab-m2-cam-overlay { display:none; position:absolute; inset:0; width:100%; height:100%; pointer-events:none; }
@@ -127,7 +133,13 @@ input[type="file"] { display:none; }
 #ab-rec-overlay { position:absolute; top:8px; right:8px; font-size:0.58rem; letter-spacing:0.12em; color:var(--danger); background:rgba(255,248,240,0.92); padding:0.2rem 0.5rem; border-radius:2px; border:1px solid var(--danger-lt); display:none; z-index:5; }
 .ab-fullscreen-btn { position:absolute; top:8px; left:8px; z-index:6; display:inline-flex; align-items:center; justify-content:center; width:32px; height:32px; border:1px solid var(--border); border-radius:2px; background:rgba(255,248,240,0.9); color:var(--text); cursor:pointer; }
 .ab-fullscreen-btn:hover { background:var(--bg2); }
-#presence-canvas-wrap:fullscreen { width:100vw; height:100vh; max-height:none; border:0; border-radius:0; aspect-ratio:auto !important; background:var(--artboard-bg, #fff8f0); }
+/* Fullscreen (e.g. a TV / projector over HDMI): black stage, the artboard keeps its ratio (letterboxed), no cursor */
+.ab-canvas-wrap:fullscreen { width:100vw; height:100vh; max-width:none; min-width:0; margin:0; aspect-ratio:auto; border:0; border-radius:0; background:#000; cursor:none; }
+.ab-canvas-wrap:fullscreen canvas { object-fit:contain; }
+.ab-canvas-wrap:fullscreen .ab-fullscreen-btn { opacity:0; transition:opacity .2s; }
+.ab-canvas-wrap:fullscreen .ab-fullscreen-btn:hover { opacity:1; }
+.ab-canvas-wrap:-webkit-full-screen { width:100vw; height:100vh; max-width:none; min-width:0; margin:0; aspect-ratio:auto; border:0; border-radius:0; background:#000; cursor:none; }
+.ab-canvas-wrap:-webkit-full-screen canvas { object-fit:contain; }
 #ab-rec-overlay.visible { display:block; }
 .ab-card { background:var(--bg2); border:1px solid var(--border); border-radius:4px; padding:0.85rem 1rem; display:flex; flex-direction:column; gap:0.5rem; }
 .ab-card-title { font-size:0.58rem; letter-spacing:0.15em; text-transform:uppercase; color:var(--text3); }
@@ -250,5 +262,5 @@ canvas.ls-ov { pointer-events:none; }
 .ch-score { font-size:0.62rem; color:var(--text3); }
 
 @media(max-width:900px){ .ls-top{grid-template-columns:1fr 1fr;} .ls-sidebar{grid-column:1/-1;} .ab-layout{grid-template-columns:1fr;} }
-@media(max-width:900px) and (orientation: portrait){ body{padding:0.7rem 0.6rem 1rem;} .page{padding:0.8rem;} .ab-layout{grid-template-columns:1fr; gap:0.7rem; align-items:start;} .ab-sidebar{gap:0.55rem;} .ab-canvas-wrap{aspect-ratio:9/16; min-height:min(52vh, 420px);} .ab-cam-wrap{aspect-ratio:4/3; max-height:34vh;} }
+@media(max-width:900px) and (orientation: portrait){ body{padding:0.7rem 0.6rem 1rem;} .page{padding:0.8rem;} .ab-layout{grid-template-columns:1fr; gap:0.7rem; align-items:start;} .ab-sidebar{gap:0.55rem;} .ab-cam-wrap{aspect-ratio:4/3; max-height:34vh;} }
 @media(max-width:600px){ .ls-top{grid-template-columns:1fr;} .controls{grid-template-columns:1fr;} .control-cell.full{grid-column:1;} .ab-ratio-grid{grid-template-columns:repeat(2, minmax(0, 1fr));} .ab-color-pad{grid-template-columns:repeat(4, minmax(0, 1fr));} }

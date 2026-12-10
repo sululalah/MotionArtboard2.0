@@ -262,12 +262,12 @@
 
     // ── per-frame optical-flow propagation ──
     /** @param gray Uint8Array (flowSize().w × .h) luma of the current frame; may be null when flow is off */
-    stepFlow(gray, t) {
+    stepFlow(gray, t, shared) {
       const cfg = this.cfg;
-      this.frameId++;
+      if (shared) this.frameId = shared.frameId; else this.frameId++;   // `shared` = {pyr, frameId}: one pyramid for every tracked person
       const dt = this.lastT ? clamp((t - this.lastT) / 1000, 0.005, 0.2) : 1 / 30;
       this.lastT = t;
-      const pyr = (cfg.useFlow && gray) ? buildPyramid(gray, this.FW, this.FH, cfg.levels) : null;
+      const pyr = shared ? shared.pyr : ((cfg.useFlow && gray) ? buildPyramid(gray, this.FW, this.FH, cfg.levels) : null);
       const prev = this.prevPyr;
       const vis = KP_NAMES.filter(n => this.kp[n].visible);
       let res = null;
@@ -358,7 +358,7 @@
     // ── segmentation mask: {labels:Uint8Array(w*h, 255=background), w, h} ──
     ingestMask(mask, frameId, t) {
       this.mask = { labels: mask.labels, w: mask.w, h: mask.h, frameId, t };
-      if (!this.cfg.useSeg) return;
+      if (!this.cfg.useSeg || this.cfg.segReacquire === false) return;
       Object.keys(SEG_ENDPOINT).forEach(n => {
         const s = this.kp[n];
         if (s.visible && s.age <= this.cfg.segAssistAge) return;  // pose is recent enough, nothing to fix
@@ -407,9 +407,7 @@
 
     /** Assign every foreground mask pixel to a colour group (0..6, 255 = background).
      *  Pose gives identity (nearest bone), BodyPix labels are the fallback where pose has nothing. */
-    buildGroupMap(mask) {
-      const m = mask || this.mask;
-      const out = new Uint8Array(m.w * m.h).fill(255);
+    _boneSet() {
       const P = n => (this.kp[n].visible ? this.kp[n] : null);
       const ls = P('left_shoulder'), rs = P('right_shoulder'), lh = P('left_hip'), rh = P('right_hip');
       const mid = (a, b) => (a && b ? { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 } : (a || b));
@@ -434,6 +432,13 @@
       add(lh, rh, GROUP.hips, 0.38 * S);
       const nose = P('nose');
       if (nose) add(nose, null, GROUP.head, 0.5 * S);
+      return { bones, S, ms, mh };
+    }
+
+    buildGroupMap(mask) {
+      const m = mask || this.mask;
+      const out = new Uint8Array(m.w * m.h).fill(255);
+      const { bones } = this._boneSet();
       // fallback torso/hips split for label-only pixels
       let tMin = 1e9, tMax = -1e9;
       const sx = this.W / m.w, sy = this.H / m.h;
@@ -466,7 +471,178 @@
     }
   }
 
-  const api = { BodyFusion, OneEuro, KP_NAMES, GROUP, LABEL_TO_GROUP, buildPyramid, lkTrack, trackPoints, DEFAULTS };
+
+  // ═══════════════════════════════════════════════════════════════════════════
+  //  MultiBodyFusion — several dancers at once.
+  //  One BodyFusion per person (so every guarantee of the single-person tracker holds per person), plus:
+  //   • one shared optical-flow pyramid per frame (the expensive part is computed once)
+  //   • pose ↔ person association (identity survives crossings: compared against where each person WAS when the pose was computed)
+  //   • people appear when an unmatched, confident pose shows up, and expire when nothing of them is left
+  //   • silhouette pixels are assigned to a person first (nearest bone), then to that person's colour group
+  //  Group map values are  slot*8 + group  (slot 0 → plain group ids, so single-person code keeps working unchanged).
+  // ═══════════════════════════════════════════════════════════════════════════
+  const MULTI_DEFAULTS = { maxPeople: 6, matchMax: 1.1, newScore: 0.35, newMinJoints: 6, expireMs: 900, poseLostMs: 1500, jointMin: 0.3, segReacquire: false };
+
+  class MultiBodyFusion {
+    constructor(opts) {
+      this.cfg = Object.assign({}, DEFAULTS, MULTI_DEFAULTS, opts || {});
+      this.W = 0; this.H = 0; this.FW = 0; this.FH = 0; this.fs = 1;
+      this.people = []; this.nextId = 1; this.frameId = 0; this.lastT = 0; this.mask = null; this.lastOwners = [];
+      this._gone = { flowOk: 0, flowTried: 0, poseRejected: 0, poseAccepted: 0, segAssists: 0 };
+    }
+    configure(o) { Object.assign(this.cfg, o); this.people.forEach(p => p.tr.configure(o)); }
+    setSize(W, H) {
+      if (W === this.W && H === this.H) return;
+      this.W = W; this.H = H;
+      this.FW = this.cfg.flowWidth; this.FH = Math.max(24, Math.round(H * this.FW / W)); this.fs = this.FW / W;
+      this.people = []; this.mask = null; this.lastOwners = [];
+    }
+    flowSize() { return { w: this.FW, h: this.FH }; }
+    reset() { this.people = []; this.mask = null; this.frameId = 0; this.lastOwners = []; }
+    get peopleCount() { return this.people.length; }
+    get stats() {
+      const t = Object.assign({}, this._gone);
+      this.people.forEach(p => { const s = p.tr.stats; t.flowOk += s.flowOk; t.flowTried += s.flowTried; t.poseRejected += s.poseRejected; t.poseAccepted += s.poseAccepted; t.segAssists += s.segAssists; });
+      return t;
+    }
+
+    // one pyramid, every person steps on the same frame id
+    stepFlow(gray, t) {
+      const cfg = this.cfg;
+      this.frameId++; this.lastT = t;
+      const pyr = (cfg.useFlow && gray) ? buildPyramid(gray, this.FW, this.FH, cfg.levels) : null;
+      const shared = { pyr, frameId: this.frameId };
+      this.people.forEach(p => p.tr.stepFlow(gray, t, shared));
+      this.people = this.people.filter(p => {
+        const vis = KP_NAMES.some(n => p.tr.kp[n].visible);
+        // a dancer who left keeps "flow support" from the static background, so no pose match for a while also means gone
+        const lost = t - p.lastPoseT > cfg.poseLostMs;
+        if (vis && !lost) { p.emptySince = null; return true; }
+        if (!lost) { if (p.emptySince == null) p.emptySince = t; if (t - p.emptySince <= cfg.expireMs) return true; }
+        const s = p.tr.stats; Object.keys(this._gone).forEach(k => { this._gone[k] += s[k] || 0; });   // keep the running totals monotonic
+        return false;
+      });
+      return this.frameId;
+    }
+
+    // ── association ──
+    _candidate(raw) {
+      if (!raw) return null;
+      const pts = {}; let n = 0, sum = 0, cx = 0, cy = 0;
+      KP_NAMES.forEach(nm => {
+        const m = raw[nm] || (raw.keypoints && raw.keypoints.find(k => k.name === nm));
+        if (!m) return;
+        const c = m.confidence !== undefined ? m.confidence : (m.score || 0);
+        if (c >= this.cfg.jointMin) { pts[nm] = { x: m.x, y: m.y, c }; n++; sum += c; cx += m.x; cy += m.y; }
+      });
+      return n ? { raw, pts, n, avg: sum / n, cx: cx / n, cy: cy / n } : null;
+    }
+    _scale(p) { return this._personInfo(p).S; }
+    _personInfo(p) {
+      const bs = p.tr._boneSet();
+      let cx = 0, cy = 0, n = 0;
+      KP_NAMES.forEach(nm => { const k = p.tr.kp[nm]; if (k.visible) { cx += k.x; cy += k.y; n++; } });
+      return { S: bs.S, cx: n ? cx / n : 0, cy: n ? cy / n : 0, n };
+    }
+    /** mean joint distance (in body-lengths) between a person — as it was when the pose was computed — and a candidate pose */
+    _cost(p, c, frameId) {
+      const info = this._personInfo(p);
+      if (!info.n) return Infinity;
+      const h = p.tr._histAt(frameId);
+      let sum = 0, cnt = 0;
+      for (const nm in c.pts) {
+        const ref = h && h.pos[nm] && h.pos[nm][2] ? h.pos[nm] : (p.tr.kp[nm].visible ? [p.tr.kp[nm].x, p.tr.kp[nm].y, 1] : null);
+        if (!ref) continue;
+        sum += Math.hypot(c.pts[nm].x - ref[0], c.pts[nm].y - ref[1]); cnt++;
+      }
+      if (cnt >= 2) return (sum / cnt) / info.S;
+      return 1.5 * Math.hypot(c.cx - info.cx, c.cy - info.cy) / info.S;     // too little overlap: compare body centres, with a penalty
+    }
+    /** @param poses array of ml5 poses (any order, any count) computed on frame `frameId` */
+    ingestPoses(poses, frameId, t) {
+      const cfg = this.cfg;
+      const cand = (poses || []).map(r => this._candidate(r)).filter(Boolean);
+      const pairs = [];
+      cand.forEach((c, ci) => this.people.forEach((p, pi) => { const cost = this._cost(p, c, frameId); if (cost < cfg.matchMax) pairs.push([cost, ci, pi]); }));
+      pairs.sort((a, b) => a[0] - b[0]);
+      const usedC = new Set(), usedP = new Set();
+      pairs.forEach(([, ci, pi]) => {
+        if (usedC.has(ci) || usedP.has(pi)) return;
+        usedC.add(ci); usedP.add(pi);
+        this.people[pi].lastPoseT = t; this.people[pi].tr.ingestPose(cand[ci].raw, frameId, t);
+      });
+      cand.forEach((c, ci) => {
+        if (usedC.has(ci) || this.people.length >= cfg.maxPeople) return;
+        if (c.n < cfg.newMinJoints || c.avg < cfg.newScore) return;
+        // a pose sitting on top of an existing person that did not match is a duplicate detection, not a new dancer
+        const dup = this.people.some(p => { const i = this._personInfo(p); return i.n && Math.hypot(c.cx - i.cx, c.cy - i.cy) < 0.45 * i.S; });
+        if (dup) return;
+        const tr = new BodyFusion(cfg); tr.setSize(this.W, this.H); tr.frameId = this.frameId; tr.mask = this.mask;
+        const person = { id: this.nextId++, tr, emptySince: null, lastPoseT: t };
+        this.people.push(person);
+        tr.ingestPose(c.raw, frameId, t);
+      });
+    }
+
+    ingestMask(mask, frameId, t) {
+      this.mask = { labels: mask.labels, w: mask.w, h: mask.h, frameId, t };
+      this.people.forEach(p => p.tr.ingestMask(mask, frameId, t));
+    }
+    _maskFresh(t) { return !!this.mask && this.cfg.useSeg && (t - this.mask.t) < this.cfg.maskMaxAgeMs; }
+    displacementSince() { return { dx: 0, dy: 0, n: 0 }; }
+
+    /** [{id, pose, tr}] for everybody who currently has at least one visible joint */
+    getPeople(t) {
+      return this.people.map(p => ({ id: p.id, pose: p.tr.getPose(t), tr: p.tr })).filter(x => x.pose.visibleCount > 0);
+    }
+
+    /** Silhouette → (person, part). Each pixel goes to the person whose bone is nearest, then to that bone's part;
+     *  pixels no bone claims fall back to the BodyPix label of the nearest person. */
+    buildGroupMap(mask) {
+      const m = mask || this.mask;
+      const out = new Uint8Array(m.w * m.h).fill(255);
+      const sx = this.W / m.w, sy = this.H / m.h;
+      const P = this.people.map(p => {
+        const bs = p.tr._boneSet(), info = this._personInfo(p);
+        let x0 = 1e9, y0 = 1e9, x1 = -1e9, y1 = -1e9;
+        bs.bones.forEach(b => { x0 = Math.min(x0, b.ax, b.bx); x1 = Math.max(x1, b.ax, b.bx); y0 = Math.min(y0, b.ay, b.by); y1 = Math.max(y1, b.ay, b.by); });
+        const pad = 1.7 * bs.S;
+        const hipLine = bs.ms && bs.mh ? bs.ms.y + (bs.mh.y - bs.ms.y) * 0.72 : (bs.mh ? bs.mh.y : 1e9);
+        return { tr: p.tr, bones: bs.bones, S: bs.S, cx: info.cx, cy: info.cy, n: info.n, x0: x0 - pad, y0: y0 - pad, x1: x1 + pad, y1: y1 + pad, hipLine };
+      });
+      this.lastOwners = P.map(q => q.tr);
+      const live = P.filter(q => q.n && q.bones.length);
+      for (let y = 0; y < m.h; y++) {
+        const ay = (y + 0.5) * sy;
+        for (let x = 0; x < m.w; x++) {
+          const lab = m.labels[y * m.w + x];
+          if (lab === 255) continue;
+          const ax = (x + 0.5) * sx;
+          let best = 1e9, bi = -1, bg = 255;
+          for (let i = 0; i < P.length; i++) {
+            const q = P[i];
+            if (!q.n || ax < q.x0 || ax > q.x1 || ay < q.y0 || ay > q.y1) continue;
+            for (let b = 0; b < q.bones.length; b++) {
+              const B = q.bones[b], vx = B.bx - B.ax, vy = B.by - B.ay, L2 = vx * vx + vy * vy;
+              let u = L2 > 1e-6 ? ((ax - B.ax) * vx + (ay - B.ay) * vy) / L2 : 0; u = u < 0 ? 0 : u > 1 ? 1 : u;
+              const d = Math.hypot(ax - (B.ax + u * vx), ay - (B.ay + u * vy)) / B.r;
+              if (d < best) { best = d; bi = i; bg = B.g; }
+            }
+          }
+          if (bi >= 0 && best <= 1.5) { out[y * m.w + x] = bi * 8 + bg; continue; }
+          // fallback: nearest person (in body-lengths), part from the BodyPix label
+          let oi = 0, od = 1e9;
+          if (live.length) for (let i = 0; i < P.length; i++) { const q = P[i]; if (!q.n) continue; const d = Math.hypot(ax - q.cx, ay - q.cy) / q.S; if (d < od) { od = d; oi = i; } }
+          let g = LABEL_TO_GROUP[lab];
+          if (g === GROUP.torso && live.length && ay >= P[oi].hipLine) g = GROUP.hips;
+          out[y * m.w + x] = oi * 8 + g;
+        }
+      }
+      return out;
+    }
+  }
+
+  const api = { BodyFusion, MultiBodyFusion, OneEuro, KP_NAMES, GROUP, LABEL_TO_GROUP, buildPyramid, lkTrack, trackPoints, DEFAULTS };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   else root.BodyFusionLib = api;
 })(typeof window !== 'undefined' ? window : globalThis);
