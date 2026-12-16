@@ -1005,7 +1005,7 @@ document.querySelectorAll('.nav-tab').forEach(t=>{
   const abTrackModeHint=document.getElementById('ab-track-mode-hint');
   let abAspectRatio='4:3';
   let abLW=960,abLH=720,abS=1.5;   // logical drawing size (what all coordinates/brush sizes use) and the bitmap scale on top of it
-  let abBgColor='#fff8f0';
+  let abBgColor='#ffffff';
   let abBrushStyle='soft';
   let abDisplayMode='artboard';
   let abTrackMode='stable';
@@ -1293,7 +1293,7 @@ document.querySelectorAll('.nav-tab').forEach(t=>{
     function halo(ctx,src,cw,ch,r,alpha){ctx.globalAlpha=alpha;for(let a=0;a<8;a++){const t=a*Math.PI/4;ctx.drawImage(src,Math.cos(t)*r,Math.sin(t)*r,cw,ch);}}
     function paintChunkStyle(ctx,cw,ch){
       const st=abBrushStyle,size=parseInt(abBrushSl.value,10),hs=abHideStyle();
-      const bg=abHexRgb(abBgColor.length===7?abBgColor:'#fff8f0'),darkBg=(0.299*bg.r+0.587*bg.g+0.114*bg.b)<115;
+      const bg=abHexRgb(abBgColor.length===7?abBgColor:'#ffffff'),darkBg=(0.299*bg.r+0.587*bg.g+0.114*bg.b)<115;
       ctx.imageSmoothingEnabled=true;ctx.globalCompositeOperation='source-over';
       if(st==='ink'){
         // crisp, hard-edged flat colour with a thin rim in a deeper shade of the part's own colour
@@ -1470,13 +1470,11 @@ document.querySelectorAll('.nav-tab').forEach(t=>{
   const abSetVisual=m=>window.dispatchEvent(new CustomEvent('artboard-display-mode',{detail:m}));
   // Solo = 1 dancer, Thunder model (most accurate) · Multi = up to 6 dancers, MultiPose model, each tracked and painted separately
   const abPeopleBtns={solo:document.getElementById('ab-people-solo'),multi:document.getElementById('ab-people-multi')};
-  const abPeopleHint=document.getElementById('ab-people-hint');
   function abSetPeople(mode,restart=true){
     mode=mode==='multi'?'multi':'solo';
     const changed=mode!==abPeopleMode;abPeopleMode=mode;
     try{localStorage.setItem('abPeople',mode);}catch(e){}
     Object.keys(abPeopleBtns).forEach(k=>abPeopleBtns[k]&&abPeopleBtns[k].classList.toggle('active',k===mode));
-    if(abPeopleHint)abPeopleHint.textContent=mode==='multi'?'Multi: up to 6 dancers, each tracked and painted on their own. Slightly less precise than Solo.':'Solo: most accurate — one dancer, every joint followed with pose + segmentation + flow.';
     if(!changed||!restart)return;
     // a running tracker is rebuilt for the new mode; the canvas is not cleared
     if(abMainPipe.active&&abActiveVid)abInitBP(abActiveVid,abActiveMirror);
@@ -1631,7 +1629,7 @@ document.querySelectorAll('.nav-tab').forEach(t=>{
   if(abM2ClearBtn){abM2ClearBtn.addEventListener('click',()=>{abResetTrails();abResetSurface();});}
   abSetAspectRatio('16:9');
   abSetBrushStyle('soft');
-  abSetBackground('#fff8f0');
+  abSetBackground('#ffffff');
   abSetOverlayVisibility(false);
   abSetOverlayOpacity(40);
   abResize();

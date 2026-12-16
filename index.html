@@ -19,8 +19,8 @@
 ════════════════════════════════════════════════ -->
 <div class="page active" id="tab-artboard">
   <div class="ab-mode-bar">
-    <button class="ab-mode-btn active" id="ab-mode1-btn">Transcribe movements to Artboard<span class="ab-mode-desc">Camera or video → watercolor painting → export MP4</span></button>
-    <button class="ab-mode-btn" id="ab-mode2-btn">Create movements from Artboard Records<span class="ab-mode-desc">Import artboard video → follow ghost lines → export MP4</span></button>
+    <button class="ab-mode-btn active" id="ab-mode1-btn">Transcribe movements to Artboard</button>
+    <button class="ab-mode-btn" id="ab-mode2-btn">Create movements from Artboard Records</button>
   </div>
   <div class="ab-layout">
     <div class="ab-sidebar">
@@ -61,7 +61,6 @@
           <button class="source-tab active" id="ab-visual-lines" type="button">Lines</button>
           <button class="source-tab" id="ab-visual-chunks" type="button">Chunks</button>
         </div>
-        <div style="font-size:0.58rem;color:var(--text3);line-height:1.35;">Switch any time — the canvas is not cleared, so Lines and Chunks can be layered.</div>
       </div>
       <div class="ab-card">
         <div class="ab-card-title">People</div>
@@ -69,7 +68,6 @@
           <button class="source-tab active" id="ab-people-solo" type="button">Solo</button>
           <button class="source-tab" id="ab-people-multi" type="button">Multi</button>
         </div>
-        <div id="ab-people-hint" style="font-size:0.58rem;color:var(--text3);line-height:1.35;">Solo: most accurate — one dancer, every joint followed with pose + segmentation + flow.</div>
       </div>
       <div class="ab-card">
         <div class="ab-card-title">Brush</div>
@@ -152,34 +150,34 @@
       </div>
       <div class="ab-card">
         <div class="ab-card-title">Body part colours</div>
-        <div class="color-row"><input type="checkbox" id="ab-enable-head" checked style="cursor:pointer;accent-color:var(--accent);flex-shrink:0;"><label class="color-swatch-label" for="ab-enable-head">Head</label><input type="color" id="ab-color-head" value="#e8735a"><code class="ab-hex-display" id="ab-hex-head">#E8735A</code></div>
-        <div class="color-row"><input type="checkbox" id="ab-enable-torso" checked style="cursor:pointer;accent-color:var(--accent);flex-shrink:0;"><label class="color-swatch-label" for="ab-enable-torso">Torso</label><input type="color" id="ab-color-torso" value="#d68a58"><code class="ab-hex-display" id="ab-hex-torso">#D68A58</code></div>
-        <div class="color-row"><input type="checkbox" id="ab-enable-hips" checked style="cursor:pointer;accent-color:var(--accent);flex-shrink:0;"><label class="color-swatch-label" for="ab-enable-hips">Hips</label><input type="color" id="ab-color-hips" value="#c66b83"><code class="ab-hex-display" id="ab-hex-hips">#C66B83</code></div>
-        <div class="color-row"><input type="checkbox" id="ab-enable-lhand" checked style="cursor:pointer;accent-color:var(--accent);flex-shrink:0;"><label class="color-swatch-label" for="ab-enable-lhand">Left hand</label><input type="color" id="ab-color-lhand" value="#e87ca0"><code class="ab-hex-display" id="ab-hex-lhand">#E87CA0</code></div>
-        <div class="color-row"><input type="checkbox" id="ab-enable-rhand" checked style="cursor:pointer;accent-color:var(--accent);flex-shrink:0;"><label class="color-swatch-label" for="ab-enable-rhand">Right hand</label><input type="color" id="ab-color-rhand" value="#5a9a6a"><code class="ab-hex-display" id="ab-hex-rhand">#5A9A6A</code></div>
-        <div class="color-row"><input type="checkbox" id="ab-enable-lfoot" checked style="cursor:pointer;accent-color:var(--accent);flex-shrink:0;"><label class="color-swatch-label" for="ab-enable-lfoot">Left foot</label><input type="color" id="ab-color-lfoot" value="#7a5a9a"><code class="ab-hex-display" id="ab-hex-lfoot">#7A5A9A</code></div>
-        <div class="color-row"><input type="checkbox" id="ab-enable-rfoot" checked style="cursor:pointer;accent-color:var(--accent);flex-shrink:0;"><label class="color-swatch-label" for="ab-enable-rfoot">Right foot</label><input type="color" id="ab-color-rfoot" value="#4a7aaa"><code class="ab-hex-display" id="ab-hex-rfoot">#4A7AAA</code></div>
+        <div class="color-row"><input type="checkbox" id="ab-enable-head" checked style="cursor:pointer;accent-color:var(--accent);flex-shrink:0;"><label class="color-swatch-label" for="ab-enable-head">Head</label><input type="color" id="ab-color-head" value="#ff4a1c"><code class="ab-hex-display" id="ab-hex-head">#FF4A1C</code></div>
+        <div class="color-row"><input type="checkbox" id="ab-enable-torso" checked style="cursor:pointer;accent-color:var(--accent);flex-shrink:0;"><label class="color-swatch-label" for="ab-enable-torso">Torso</label><input type="color" id="ab-color-torso" value="#ffb000"><code class="ab-hex-display" id="ab-hex-torso">#FFB000</code></div>
+        <div class="color-row"><input type="checkbox" id="ab-enable-hips" checked style="cursor:pointer;accent-color:var(--accent);flex-shrink:0;"><label class="color-swatch-label" for="ab-enable-hips">Hips</label><input type="color" id="ab-color-hips" value="#e6007e"><code class="ab-hex-display" id="ab-hex-hips">#E6007E</code></div>
+        <div class="color-row"><input type="checkbox" id="ab-enable-lhand" checked style="cursor:pointer;accent-color:var(--accent);flex-shrink:0;"><label class="color-swatch-label" for="ab-enable-lhand">Left hand</label><input type="color" id="ab-color-lhand" value="#7b2fff"><code class="ab-hex-display" id="ab-hex-lhand">#7B2FFF</code></div>
+        <div class="color-row"><input type="checkbox" id="ab-enable-rhand" checked style="cursor:pointer;accent-color:var(--accent);flex-shrink:0;"><label class="color-swatch-label" for="ab-enable-rhand">Right hand</label><input type="color" id="ab-color-rhand" value="#00c46a"><code class="ab-hex-display" id="ab-hex-rhand">#00C46A</code></div>
+        <div class="color-row"><input type="checkbox" id="ab-enable-lfoot" checked style="cursor:pointer;accent-color:var(--accent);flex-shrink:0;"><label class="color-swatch-label" for="ab-enable-lfoot">Left foot</label><input type="color" id="ab-color-lfoot" value="#0066ff"><code class="ab-hex-display" id="ab-hex-lfoot">#0066FF</code></div>
+        <div class="color-row"><input type="checkbox" id="ab-enable-rfoot" checked style="cursor:pointer;accent-color:var(--accent);flex-shrink:0;"><label class="color-swatch-label" for="ab-enable-rfoot">Right foot</label><input type="color" id="ab-color-rfoot" value="#00b8d9"><code class="ab-hex-display" id="ab-hex-rfoot">#00B8D9</code></div>
       </div>
       <div class="ab-card">
         <div class="ab-card-title">Artboard background</div>
         <div class="ab-color-pad">
-          <button type="button" class="ab-color-swatch active" data-color="#fff8f0" style="background:#fff8f0"></button>
-          <button type="button" class="ab-color-swatch" data-color="#1f1a17" style="background:#1f1a17"></button>
-          <button type="button" class="ab-color-swatch" data-color="#ffffff" style="background:#ffffff"></button>
-          <button type="button" class="ab-color-swatch" data-color="#e8f2ff" style="background:#e8f2ff"></button>
-          <button type="button" class="ab-color-swatch" data-color="#fbe8ff" style="background:#fbe8ff"></button>
-          <button type="button" class="ab-color-swatch" data-color="#e8f8e8" style="background:#e8f8e8"></button>
-          <button type="button" class="ab-color-swatch" data-color="#fff2d8" style="background:#fff2d8"></button>
-          <button type="button" class="ab-color-swatch" data-color="#f3dede" style="background:#f3dede"></button>
+          <button type="button" class="ab-color-swatch active" data-color="#ffffff" style="background:#ffffff"></button>
+          <button type="button" class="ab-color-swatch" data-color="#000000" style="background:#000000"></button>
+          <button type="button" class="ab-color-swatch" data-color="#b391ff" style="background:#b391ff"></button>
+          <button type="button" class="ab-color-swatch" data-color="#2b0010" style="background:#2b0010"></button>
+          <button type="button" class="ab-color-swatch" data-color="#006eb1" style="background:#006eb1"></button>
+          <button type="button" class="ab-color-swatch" data-color="#c5e0c8" style="background:#c5e0c8"></button>
+          <button type="button" class="ab-color-swatch" data-color="#ffc6b2" style="background:#ffc6b2"></button>
+          <button type="button" class="ab-color-swatch" data-color="#dbccc5" style="background:#dbccc5"></button>
         </div>
         <div class="control-row" style="margin-top:0.35rem;">
           <label class="btn" for="ab-bg-color-input">Custom</label>
-          <input type="color" id="ab-bg-color-input" value="#fff8f0">
-          <code class="ab-hex-display" id="ab-bg-hex">#FFF8F0</code>
+          <input type="color" id="ab-bg-color-input" value="#ffffff">
+          <code class="ab-hex-display" id="ab-bg-hex">#FFFFFF</code>
         </div>
       </div>
     </div>
-    <div style="display:flex;flex-direction:column;gap:0.75rem;">
+    <div class="ab-stage" style="display:flex;flex-direction:column;gap:0.75rem;">
       <div class="panel-label" id="ab-page-title">Artboard</div>
       <div class="ab-canvas-wrap" id="ab-canvas-wrap" style="--rw:16;--rh:9;">
         <button type="button" class="ab-fullscreen-btn" id="ab-fullscreen-btn" title="Fullscreen artboard">⤢</button>
