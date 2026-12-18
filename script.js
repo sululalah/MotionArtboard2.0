@@ -6,14 +6,27 @@
 //  detach(videoEl) → camera is released only when the last consumer leaves
 // ════════════════════════════════════════════════════
 const CameraHub=(()=>{
-  const CONSTRAINTS={video:{width:640,height:480,facingMode:'user'},audio:false};
+  // device + quality are chosen in the Artboard "Camera" card and remembered; the default is the first camera at 1280×720
+  const lsGet=(k,d)=>{try{return localStorage.getItem(k)||d;}catch(e){return d;}};
+  const prefs={deviceId:lsGet('abCamDevice',''),res:lsGet('abCamRes','720')};
+  const SIZES={'480':[640,480],'720':[1280,720],'1080':[1920,1080]};
+  function constraints(){
+    const [w,h]=SIZES[prefs.res]||SIZES['720'];
+    const v={width:{ideal:w},height:{ideal:h},frameRate:{ideal:30}};
+    if(prefs.deviceId) v.deviceId={exact:prefs.deviceId}; else v.facingMode='user';
+    return {video:v,audio:false};
+  }
   let stream=null,pending=null;
   const consumers=new Set();
   const alive=s=>!!s&&s.getVideoTracks().some(t=>t.readyState==='live');
   function acquire(){
     if(alive(stream)) return Promise.resolve(stream);
     if(pending) return pending;           // two tabs asking at once share one request
-    pending=navigator.mediaDevices.getUserMedia(CONSTRAINTS).then(s=>{
+    pending=navigator.mediaDevices.getUserMedia(constraints()).catch(err=>{
+      // a remembered device may be unplugged: fall back to the default camera instead of failing
+      if(prefs.deviceId&&(err.name==='OverconstrainedError'||err.name==='NotFoundError')){prefs.deviceId='';try{localStorage.removeItem('abCamDevice');}catch(e){}return navigator.mediaDevices.getUserMedia(constraints());}
+      throw err;
+    }).then(s=>{
       stream=s; pending=null;
       s.getVideoTracks().forEach(t=>t.addEventListener('ended',()=>{ if(stream===s) stream=null; }));
       return s;
@@ -35,7 +48,10 @@ const CameraHub=(()=>{
       stream=null;
     }
   }
-  return {attach,detach,get active(){return alive(stream);}};
+  const setPrefs=p=>{Object.assign(prefs,p);try{localStorage.setItem('abCamDevice',prefs.deviceId||'');localStorage.setItem('abCamRes',prefs.res);}catch(e){}};
+  async function devices(){try{return (await navigator.mediaDevices.enumerateDevices()).filter(d=>d.kind==='videoinput');}catch(e){return[];}}
+  function info(){const t=stream&&stream.getVideoTracks()[0];if(!t)return null;const st=t.getSettings?t.getSettings():{};return {label:t.label||'',width:st.width||0,height:st.height||0,fps:st.frameRate?Math.round(st.frameRate):0,deviceId:st.deviceId||''};}
+  return {attach,detach,setPrefs,devices,info,prefs,get active(){return alive(stream);}};
 })();
 
 // Which tabs share a page/camera. Moving inside a group keeps the camera running.
@@ -1191,13 +1207,86 @@ document.querySelectorAll('.nav-tab').forEach(t=>{
     ctx.restore();
   }
 
+
+  // ───────── Stage zone, low-light boost, diagnostics ─────────
+  // Zone = 4 corners (normalised 0..1 in the UNMIRRORED camera image) of the taped stage area.
+  //  • the model only sees the zone enlarged by ZONE_BLACKOUT (so arms swung outside the tape are kept), everything else is black and cropped away
+  //  • a detected person is accepted only if their FEET are inside the zone enlarged by ZONE_GATE — an audience member who reaches in is ignored
+  const ZONE_BLACKOUT=1.3,ZONE_GATE=1.08;
+  let abZone=(()=>{try{const z=JSON.parse(localStorage.getItem('abZone')||'null');if(z&&Array.isArray(z.pts)&&z.pts.length===4)return{pts:z.pts,on:z.on!==false};}catch(e){}return{pts:[],on:true};})();
+  let abZoneDraft=null;
+  const abZoneSave=()=>{try{localStorage.setItem('abZone',JSON.stringify(abZone));}catch(e){}};
+  let abLowLight=(()=>{try{return Math.max(0,Math.min(100,parseInt(localStorage.getItem('abLowLight')||'0',10)||0));}catch(e){return 0;}})();
+  const abZoneReady=()=>abZone.on&&abZone.pts.length===4;
+  function abZoneScaled(k){const p=abZone.pts,cx=(p[0].x+p[1].x+p[2].x+p[3].x)/4,cy=(p[0].y+p[1].y+p[2].y+p[3].y)/4;return p.map(q=>({x:cx+(q.x-cx)*k,y:cy+(q.y-cy)*k}));}
+  function abInPoly(x,y,poly){let c=false;for(let i=0,j=poly.length-1;i<poly.length;j=i++){const a=poly[i],b=poly[j];if((a.y>y)!==(b.y>y)&&x<(b.x-a.x)*(y-a.y)/(b.y-a.y)+a.x)c=!c;}return c;}
+  // low light: lifts the shadows (1-(1-x)^k) without clipping highlights. Only the model input is changed, never what is shown.
+  const abLUT=new Uint8Array(256);let abLUTk=-1;
+  function abApplyBoost(ctx,w,h){
+    if(abLowLight<=0)return;
+    const k=1+abLowLight/18;
+    if(k!==abLUTk){for(let i=0;i<256;i++)abLUT[i]=Math.round(255*(1-Math.pow(1-i/255,k)));abLUTk=k;}
+    const im=ctx.getImageData(0,0,w,h),d=im.data;
+    for(let i=0;i<d.length;i+=4){d[i]=abLUT[d[i]];d[i+1]=abLUT[d[i+1]];d[i+2]=abLUT[d[i+2]];}
+    ctx.putImageData(im,0,0);
+  }
+  // draws the zone (or the corners being placed) on a preview overlay; `mirror` = overlay is shown mirrored
+  function abDrawZone(ctx,w,h,mirror){
+    const pts=abZoneDraft||(abZone.pts.length===4&&abZone.on?abZone.pts:null);
+    if(!pts||!pts.length)return;
+    const X=p=>(mirror?1-p.x:p.x)*w,Y=p=>p.y*h;
+    ctx.save();ctx.lineWidth=2;ctx.strokeStyle='#ffffff';ctx.fillStyle='rgba(255,255,255,0.10)';ctx.setLineDash(abZoneDraft?[5,4]:[]);
+    ctx.beginPath();pts.forEach((p,i)=>i?ctx.lineTo(X(p),Y(p)):ctx.moveTo(X(p),Y(p)));if(pts.length===4)ctx.closePath();ctx.stroke();if(pts.length===4)ctx.fill();
+    ctx.setLineDash([]);ctx.fillStyle='#ffffff';ctx.font='11px sans-serif';pts.forEach((p,i)=>{ctx.beginPath();ctx.arc(X(p),Y(p),4,0,6.283);ctx.fill();if(abZoneDraft)ctx.fillText(String(i+1),X(p)+7,Y(p)-6);});
+    ctx.restore();
+  }
+
+
+  // ───────── live diagnostics + optional CSV log ─────────
+  const abDiagEl=document.getElementById('ab-diag'),abCamInfoEl=document.getElementById('ab-cam-info');
+  let abLogOn=false,abLogRows=[],abLogLast=0,abLogT0=0,abDevsFilled=false;
+  const f1=(v,d=0)=>v==null||!isFinite(v)?'–':v.toFixed(d);
+  function abDiagUpdate(d){
+    const ci=CameraHub.info();
+    const cam=ci&&ci.width?((ci.label||'camera')+' · '+ci.width+'×'+ci.height+(ci.fps?' · '+ci.fps+' fps':'')):'';
+    if(abCamInfoEl)abCamInfoEl.textContent=cam;
+    if(ci&&!abDevsFilled){abDevsFilled=true;abFillDevices();}
+    if(abDiagEl)abDiagEl.textContent=
+      'Pose '+f1(d.poseFps)+' fps · Seg '+(d.segFps==null?'–':f1(d.segFps)+' fps')+' · Flow '+(d.flow==null?'–':f1(d.flow)+'%')+'\n'+
+      'Joints '+f1(d.joints,1)+' / 17 · confidence '+f1(d.conf,2)+'\n'+
+      'Tracked '+f1(d.tracked)+'% (last 10 s)'+(d.multi?' · people '+d.people:'')+'\n'+
+      'Rejected '+d.rejected+(d.zone?' · outside zone '+d.zoneRej:'');
+    const ls=document.getElementById('ab-lock-status');
+    if(ls)ls.textContent=!d.multi?'Multi only':({off:'Off',locked:'Locked',searching:'Searching…'})[d.lock]||'Off';
+    if(abLogOn&&d.now-abLogLast>=1000){
+      abLogLast=d.now;
+      abLogRows.push([((d.now-abLogT0)/1000).toFixed(1),'"'+(ci&&ci.label||'').replace(/"/g,'')+'"',ci?ci.width:'',ci?ci.height:'',ci?ci.fps:'',f1(d.poseFps,1),d.segFps==null?'':f1(d.segFps,1),d.flow==null?'':f1(d.flow,0),f1(d.joints,1),f1(d.conf,2),f1(d.tracked,0),d.people,d.rejected,d.zoneRej,abLowLight,d.zone?1:0].join(','));
+      const li=document.getElementById('ab-log-info');if(li)li.textContent=abLogRows.length+' rows';
+    }
+  }
+  async function abFillDevices(){
+    const sel=document.getElementById('ab-cam-device');if(!sel)return;
+    const devs=await CameraHub.devices();
+    sel.innerHTML='<option value="">Default camera</option>'+devs.map((d,i)=>'<option value="'+d.deviceId+'">'+(d.label||('Camera '+(i+1)))+'</option>').join('');
+    sel.value=CameraHub.prefs.deviceId&&devs.some(d=>d.deviceId===CameraHub.prefs.deviceId)?CameraHub.prefs.deviceId:'';
+  }
+
+  // a pose belongs to the stage if its feet (ankles, else knees) are inside `poly` (pixel coords of the frame)
+  function abFeetInside(p,poly){
+    const kp=p.keypoints||[],pick=names=>kp.filter(k=>names.includes(k.name)&&(k.confidence!==undefined?k.confidence:(k.score||0))>=0.3);
+    let f=pick(['left_ankle','right_ankle']);if(!f.length)f=pick(['left_knee','right_knee']);
+    if(!f.length)return true;                                         // no legs visible: nothing to judge by, keep the pose
+    const x=f.reduce((a,k)=>a+k.x,0)/f.length,y=f.reduce((a,k)=>a+k.y,0)/f.length;
+    return abInPoly(x,y,poly);
+  }
   function abCreatePipeline(cfg){
     let tr=new BodyFusionLib.BodyFusion(),multi=false;
     const poseIn=document.createElement('canvas'),poseInCtx=poseIn.getContext('2d');
     const segIn=document.createElement('canvas'),segInCtx=segIn.getContext('2d');
     const flowC=document.createElement('canvas'),flowCtx=flowC.getContext('2d',{willReadFrequently:true});
     let vid=null,raf=null,active=false,session=0,lastT=0,W=0,H=0,gray=null,poseBusy=false,segBusy=false,lastSegFrame=-9;
-    let nPose=0,nSeg=0,lastStat=0,sPose=0,sSeg=0,sOk=0,sTried=0,errMsg='';const warned={};
+    let nPose=0,nSeg=0,lastStat=0,sPose=0,sSeg=0,sOk=0,sTried=0,errMsg='',nZoneRej=0;const warned={},trkLog=[];
+    const zoneActive=()=>!!(cfg.useZone&&cfg.useZone()&&abZoneReady());
     const fail=(kind,e)=>{if(!warned[kind]){console.warn('[tracking] '+kind+' error:',e);warned[kind]=1;}errMsg=kind+': '+((e&&e.message)||e);};
     function tick(now){
       raf=requestAnimationFrame(tick);
@@ -1213,22 +1302,52 @@ document.querySelectorAll('.nav-tab').forEach(t=>{
       if(tr.cfg.useFlow){flowCtx.drawImage(fc,0,0,flowC.width,flowC.height);const d=flowCtx.getImageData(0,0,flowC.width,flowC.height).data;for(let i=0,j=0;j<gray.length;i+=4,j++)gray[j]=(d[i]*77+d[i+1]*150+d[i+2]*29)>>8;g=gray;}
       const fid=tr.stepFlow(g,now),my=session;
       // 2) pose: as fast as the model runs; its result is matched to frame `fid`, not to "now"
-      const model=multi?abPoseModelM:abPoseModel;
+      const model=multi?abPoseModelM:abPoseModel,zon=zoneActive();
       if(model&&!poseBusy){
-        poseBusy=true;if(poseIn.width!==W||poseIn.height!==H){poseIn.width=W;poseIn.height=H;}poseInCtx.drawImage(fc,0,0);
-        model.detect(poseIn).then(poses=>{poseBusy=false;if(!active||my!==session)return;nPose++;if(multi)tr.ingestPoses(poses||[],fid,performance.now());else if(poses&&poses[0])tr.ingestPose(poses[0],fid,performance.now());}).catch(e=>{poseBusy=false;fail('pose',e);});
+        poseBusy=true;
+        // model input: the (enlarged) stage zone cropped out of the full-resolution video, black outside it; otherwise the whole frame
+        let geo=null,pw=W,ph=H;
+        const vw=vid.videoWidth,vh=vid.videoHeight;
+        if(zon&&vw&&vh){
+          const poly=abZoneScaled(ZONE_BLACKOUT).map(p=>({x:p.x*W,y:p.y*H}));
+          let x0=Math.max(0,Math.min(...poly.map(p=>p.x))),x1=Math.min(W,Math.max(...poly.map(p=>p.x))),y0=Math.max(0,Math.min(...poly.map(p=>p.y))),y1=Math.min(H,Math.max(...poly.map(p=>p.y)));
+          const minW=0.3*W,minH=0.3*H;
+          if(x1-x0<minW){const c=(x0+x1)/2;x0=Math.max(0,Math.min(W-minW,c-minW/2));x1=x0+minW;}
+          if(y1-y0<minH){const c=(y0+y1)/2;y0=Math.max(0,Math.min(H-minH,c-minH/2));y1=y0+minH;}
+          geo={poly,x:x0,y:y0,w:x1-x0,h:y1-y0};
+          const ow=geo.w*vw/W,oh=geo.h*vh/H,k=Math.min(1,640/Math.max(ow,oh));
+          pw=Math.max(32,Math.round(ow*k));ph=Math.max(32,Math.round(oh*k));
+          if(poseIn.width!==pw||poseIn.height!==ph){poseIn.width=pw;poseIn.height=ph;}
+          poseInCtx.fillStyle='#000';poseInCtx.fillRect(0,0,pw,ph);
+          poseInCtx.save();poseInCtx.beginPath();geo.poly.forEach((p,i)=>{const X=(p.x-geo.x)*pw/geo.w,Y=(p.y-geo.y)*ph/geo.h;i?poseInCtx.lineTo(X,Y):poseInCtx.moveTo(X,Y);});poseInCtx.closePath();poseInCtx.clip();
+          poseInCtx.drawImage(vid,geo.x*vw/W,geo.y*vh/H,ow,oh,0,0,pw,ph);poseInCtx.restore();
+        }else{
+          if(poseIn.width!==W||poseIn.height!==H){poseIn.width=W;poseIn.height=H;}poseInCtx.drawImage(fc,0,0);
+        }
+        abApplyBoost(poseInCtx,poseIn.width,poseIn.height);
+        const gate=zon?abZoneScaled(ZONE_GATE).map(p=>({x:p.x*W,y:p.y*H})):null;
+        model.detect(poseIn).then(poses=>{
+          poseBusy=false;if(!active||my!==session)return;nPose++;
+          poses=poses||[];
+          if(geo){const sx=geo.w/pw,sy=geo.h/ph;poses.forEach(p=>{const seen=new Set(),fix=o=>{if(o&&typeof o.x==='number'&&typeof o.y==='number'&&!seen.has(o)){seen.add(o);o.x=geo.x+o.x*sx;o.y=geo.y+o.y*sy;}};(p.keypoints||[]).forEach(fix);Object.keys(p).forEach(kk=>{const v=p[kk];if(v&&typeof v==='object'&&!Array.isArray(v))fix(v);});});}
+          if(gate){poses=poses.filter(p=>{const ok=abFeetInside(p,gate);if(!ok)nZoneRej++;return ok;});}
+          if(multi)tr.ingestPoses(poses,fid,performance.now());else if(poses[0])tr.ingestPose(poses[0],fid,performance.now());
+        }).catch(e=>{poseBusy=false;fail('pose',e);});
       }
       // 3) segmentation: every 2nd+ frame, loaded lazily so tracking starts immediately
       if(tr.cfg.useSeg){
         if(!abSeg&&!abSegPromise&&!abSegFailed)abEnsureSeg().catch(()=>{});
         if(abSeg&&!segBusy&&fid-lastSegFrame>=2){
-          segBusy=true;lastSegFrame=fid;const sw=AB_SEG_W,sh=Math.round(H*sw/W);if(segIn.width!==sw||segIn.height!==sh){segIn.width=sw;segIn.height=sh;}segInCtx.drawImage(fc,0,0,sw,sh);
+          segBusy=true;lastSegFrame=fid;const sw=AB_SEG_W,sh=Math.round(H*sw/W);if(segIn.width!==sw||segIn.height!==sh){segIn.width=sw;segIn.height=sh;}if(zon){segInCtx.fillStyle='#000';segInCtx.fillRect(0,0,sw,sh);segInCtx.save();segInCtx.beginPath();abZoneScaled(ZONE_BLACKOUT).forEach((p,i)=>i?segInCtx.lineTo(p.x*sw,p.y*sh):segInCtx.moveTo(p.x*sw,p.y*sh));segInCtx.closePath();segInCtx.clip();segInCtx.drawImage(fc,0,0,sw,sh);segInCtx.restore();}else segInCtx.drawImage(fc,0,0,sw,sh);
+          abApplyBoost(segInCtx,sw,sh);
           abSeg.detect(segIn).then(r=>{segBusy=false;if(!active||my!==session)return;nSeg++;const mk=abMaskFromResult(r);if(mk)tr.ingestMask(mk,fid,performance.now());}).catch(e=>{segBusy=false;fail('segmentation',e);});
         }
       }
       // 4) render the fused skeleton (+ silhouette in Chunks)
       const people=multi?tr.getPeople(now):[{id:0,pose:tr.getPose(now),tr}];
       cfg.render(people,{tr,W,H,now,multi});
+      const visP=people.filter(p=>p.pose.visibleCount>0);
+      trkLog.push({t:now,has:visP.some(p=>p.pose.visibleCount>=6)});while(trkLog.length&&now-trkLog[0].t>10000)trkLog.shift();
       if(now-lastStat>500){
         const dt=(now-lastStat)/1000;lastStat=now;
         if(abFusionStats){
@@ -1236,13 +1355,18 @@ document.querySelectorAll('.nav-tab').forEach(t=>{
           const segTxt=abSegFailed?'✗ load failed':(!tr.cfg.useSeg?'seg off':(abSeg?((nSeg-sSeg)/dt).toFixed(0)+' fps':'seg loading…'));
           abFusionStats.textContent='pose '+((nPose-sPose)/dt).toFixed(0)+' fps · seg '+segTxt+' · flow '+(tr.cfg.useFlow?(tried?Math.round(100*ok/tried)+'% locked':'–'):'off')+(multi?' · people '+tr.peopleCount:'')+' · rejected '+st.poseRejected+(errMsg?' · ⚠ '+errMsg:'');
         }
+        {
+          let jn=0,cf=0,cn=0;visP.forEach(p=>p.pose.keypoints.forEach(k=>{if(k.visible){jn++;cf+=k.confidence;cn++;}}));
+          const st=tr.stats,tried=st.flowTried-sTried,ok=st.flowOk-sOk;
+          abDiagUpdate({now,poseFps:(nPose-sPose)/dt,segFps:tr.cfg.useSeg&&abSeg?(nSeg-sSeg)/dt:null,flow:tr.cfg.useFlow&&tried?100*ok/tried:null,joints:visP.length?jn/visP.length:0,conf:cn?cf/cn:0,tracked:trkLog.length?100*trkLog.filter(x=>x.has).length/trkLog.length:0,people:multi?tr.peopleCount:(visP.length?1:0),multi,rejected:st.poseRejected,zoneRej:nZoneRej,lock:multi?tr.lockState:null,zone:zon});
+        }
         sPose=nPose;sSeg=nSeg;sOk=tr.stats.flowOk;sTried=tr.stats.flowTried;
       }
     }
     async function start(video){
       stop();vid=video;active=true;const my=++session;
       multi=abPeopleMode==='multi';tr=multi?new BodyFusionLib.MultiBodyFusion():new BodyFusionLib.BodyFusion();
-      W=H=0;errMsg='';nPose=nSeg=sPose=sSeg=sOk=sTried=0;lastSegFrame=-9;
+      W=H=0;errMsg='';nPose=nSeg=sPose=sSeg=sOk=sTried=0;nZoneRej=0;trkLog.length=0;lastSegFrame=-9;
       abSetSt(multi?'Loading multi-person model…':'Loading pose model…');
       try{await abEnsurePose(multi);}catch(e){active=false;console.warn(e);abSetSt((multi?'Multi-person model':'Pose model')+' failed to load: '+((e&&e.message)||e));return;}
       if(!active||my!==session)return;
@@ -1330,7 +1454,8 @@ document.querySelectorAll('.nav-tab').forEach(t=>{
         const cw=abLW,ch=abLH,k=L.w/tr.W;
         compCtx.clearRect(0,0,L.w,L.h);
         // the mask is a few frames old: slide each body part along with its own tracked joints (optical-flow carried)
-        L.used.forEach((n,li)=>{if(!n)return;const ow=L.owners[(li/7)|0];const d=ow?ow.displacementSince(L.frameId,ANCH[li%7]):{dx:0,dy:0};compCtx.drawImage(L.cv[li],d.dx*k,d.dy*k);});
+        const allowed=info.multi?new Set(info.people.map(p=>p.tr)):null;
+        L.used.forEach((n,li)=>{if(!n)return;const ow=L.owners[(li/7)|0];if(allowed&&!allowed.has(ow))return;const d=ow?ow.displacementSince(L.frameId,ANCH[li%7]):{dx:0,dy:0};compCtx.drawImage(L.cv[li],d.dx*k,d.dy*k);});
         mCtx.save();if(mirror){mCtx.translate(cw,0);mCtx.scale(-1,1);}
         paintChunkStyle(mCtx,cw,ch);mCtx.restore();
         return 'mask';
@@ -1483,11 +1608,12 @@ document.querySelectorAll('.nav-tab').forEach(t=>{
   Object.keys(abPeopleBtns).forEach(k=>abPeopleBtns[k]&&abPeopleBtns[k].addEventListener('click',()=>abSetPeople(k)));
   document.getElementById('ab-visual-lines').addEventListener('click',()=>abSetVisual('artboard'));
   document.getElementById('ab-visual-chunks').addEventListener('click',()=>abSetVisual('hide'));
-  const abMainPipe=abCreatePipeline({frameC:abScaleC,frameCtx:abSCtx,skipPaused:v=>v.paused&&v!==abWebcamEl,
+  const abMainPipe=abCreatePipeline({frameC:abScaleC,frameCtx:abSCtx,skipPaused:v=>v.paused&&v!==abWebcamEl,useZone:()=>abActiveMirror,   // the zone belongs to the live camera, not to imported videos
+
     render(people,info){
       const mirror=abActiveMirror,vis=people.filter(p=>p.pose.visibleCount>0);
       info.people=vis;
-      abSkeleton(oCtx,vis.map(p=>p.pose),abPoseOv.width,abPoseOv.height,info.W,info.H,mirror);vis.forEach(p=>abFusionDots(oCtx,p.pose,abPoseOv.width,abPoseOv.height,info.W,info.H,mirror));
+      abSkeleton(oCtx,vis.map(p=>p.pose),abPoseOv.width,abPoseOv.height,info.W,info.H,mirror);vis.forEach(p=>abFusionDots(oCtx,p.pose,abPoseOv.width,abPoseOv.height,info.W,info.H,mirror));abDrawZone(oCtx,abPoseOv.width,abPoseOv.height,mirror);
       if(abDisplayMode==='hide')abChunkMain.paint(info,mirror);else abPaint(vis,info.W,info.H,mirror);
       abDrawOverlayFrame();
     }});
@@ -1586,7 +1712,7 @@ document.querySelectorAll('.nav-tab').forEach(t=>{
   document.getElementById('ab-src-vid-tab').addEventListener('click',()=>{if(abSrcMode==='vid')return;abSrcMode='vid';document.getElementById('ab-src-vid-tab').classList.add('active');document.getElementById('ab-src-cam-tab').classList.remove('active');document.getElementById('ab-vid-import-btn').style.display='inline-flex';document.getElementById('ab-cam-start-btn').style.display='none';abStopCamera();abFeedIdleMsg.textContent='Import a video to analyse';});
   document.getElementById('ab-cam-start-btn').addEventListener('click',async()=>{abSetSt('Requesting camera…');try{abCamStream=await CameraHub.attach(abWebcamEl);abWebcamEl.style.display='block';abPoseOv.style.display='block';abFeedIdle.style.display='none';document.getElementById('ab-cam-start-btn').style.display='none';document.getElementById('ab-cam-stop-btn').style.display='inline-flex';abResize();await abInitBP(abWebcamEl,true);}catch(err){abSetSt('Camera error: '+err.message);}});
   document.getElementById('ab-cam-stop-btn').addEventListener('click',()=>{abStopCamera();abFeedIdle.style.display='flex';abSetSt('Camera stopped');});
-  function abStopCamera(){abMainPipe.stop();abActiveVid=null;if(abCamStream){CameraHub.detach(abWebcamEl);abCamStream=null;}abWebcamEl.srcObject=null;abWebcamEl.style.display='none';abPoseOv.style.display='none';document.getElementById('ab-cam-start-btn').style.display='inline-flex';document.getElementById('ab-cam-stop-btn').style.display='none';abResetTrails();}
+  function abStopCamera(){abMainPipe.stop();abActiveVid=null;if(abCamStream){CameraHub.detach(abWebcamEl);abCamStream=null;}abWebcamEl.srcObject=null;abWebcamEl.style.display='none';abPoseOv.style.display='none';document.getElementById('ab-cam-start-btn').style.display='inline-flex';document.getElementById('ab-cam-stop-btn').style.display='none';abResetTrails();if(abDiagEl)abDiagEl.textContent='Start the camera to see live numbers.';if(abCamInfoEl)abCamInfoEl.textContent='';abDrawIdleZone();}
   document.getElementById('ab-vid-file-input').addEventListener('change',async e=>{const f=e.target.files[0];if(!f)return;document.getElementById('ab-sv-filename').textContent=f.name.length>28?'…'+f.name.slice(-25):f.name;abStopSrcVideo();abSrcVidEl.src=URL.createObjectURL(f);abSrcVidEl.style.display='block';abFeedIdle.style.display='none';abPoseOv.style.display='block';abVidCtrl.style.display='flex';abResize();await new Promise(res=>{abSrcVidEl.onloadedmetadata=res;});await abInitBP(abSrcVidEl,false);abSrcVidEl.play();abSetSt('Analysing video',true);});
   document.getElementById('ab-sv-play').addEventListener('click',()=>{abSrcVidEl.paused?abSrcVidEl.play():abSrcVidEl.pause();});
   document.getElementById('ab-sv-speed').addEventListener('input',function(){document.getElementById('ab-sv-speed-disp').textContent=parseFloat(this.value).toFixed(1)+'×';abSrcVidEl.playbackRate=parseFloat(this.value);});
@@ -1609,14 +1735,70 @@ document.querySelectorAll('.nav-tab').forEach(t=>{
   if(m2PlayBtn){m2PlayBtn.addEventListener('click',()=>{if(!abGhostLoaded)return;if(abGhostVid.paused){abGhostVid.play();m2PlayBtn.textContent='⏸ Pause Ghost';(function ghostTick(){if(!abGhostVid.paused&&!abGhostVid.ended){gCtx.clearRect(0,0,abGhost.width,abGhost.height);gCtx.drawImage(abGhostVid,0,0,abGhost.width,abGhost.height);requestAnimationFrame(ghostTick);}})();}else{abGhostVid.pause();m2PlayBtn.textContent='▶ Play Ghost';}});}
   let abM2Cam=null,abM2Active=false;
   const abChunkM2=abCreateChunkPainter();
-  const abM2Pipe=abCreatePipeline({frameC:abS2C,frameCtx:abS2Ctx,
+  const abM2Pipe=abCreatePipeline({frameC:abS2C,frameCtx:abS2Ctx,useZone:()=>true,
     render(people,info){
       const vis=people.filter(p=>p.pose.visibleCount>0);
       info.people=vis;
-      abSkeleton(m2Ctx,vis.map(p=>p.pose),abM2Ov.width,abM2Ov.height,info.W,info.H,true);vis.forEach(p=>abFusionDots(m2Ctx,p.pose,abM2Ov.width,abM2Ov.height,info.W,info.H,true));
+      abSkeleton(m2Ctx,vis.map(p=>p.pose),abM2Ov.width,abM2Ov.height,info.W,info.H,true);vis.forEach(p=>abFusionDots(m2Ctx,p.pose,abM2Ov.width,abM2Ov.height,info.W,info.H,true));abDrawZone(m2Ctx,abM2Ov.width,abM2Ov.height,true);
       if(abDisplayMode==='hide')abChunkM2.paint(info,true);else abPaint(vis,info.W,info.H,true);
     }});
   abSetPeople(abPeopleMode,false);
+
+  // ───────── Camera / Stage / Diagnostics cards ─────────
+  const abCamDevSel=document.getElementById('ab-cam-device'),abCamResSel=document.getElementById('ab-cam-res');
+  abCamResSel.value=CameraHub.prefs.res;abFillDevices();
+  function abRestartCamera(){const was=!!abCamStream;if(!was)return;abStopCamera();setTimeout(()=>document.getElementById('ab-cam-start-btn').click(),200);}
+  abCamDevSel.addEventListener('change',()=>{CameraHub.setPrefs({deviceId:abCamDevSel.value});abRestartCamera();});
+  abCamResSel.addEventListener('change',()=>{CameraHub.setPrefs({res:abCamResSel.value});abRestartCamera();});
+  if(navigator.mediaDevices&&navigator.mediaDevices.addEventListener)navigator.mediaDevices.addEventListener('devicechange',abFillDevices);
+  const abLowSl=document.getElementById('ab-lowlight'),abLowV=document.getElementById('ab-lowlight-v');
+  abLowSl.value=abLowLight;abLowV.textContent=abLowLight;
+  abLowSl.addEventListener('input',()=>{abLowLight=parseInt(abLowSl.value,10)||0;abLowV.textContent=abLowLight;try{localStorage.setItem('abLowLight',String(abLowLight));}catch(e){}});
+
+  const abZSet=document.getElementById('ab-zone-set'),abZClear=document.getElementById('ab-zone-clear'),abZOn=document.getElementById('ab-zone-on'),abZInfo=document.getElementById('ab-zone-info');
+  const abZoneMirror=()=>abWebcamEl.style.display==='block'?true:abActiveMirror;
+  function abZoneInfoRefresh(){abZInfo.textContent=abZoneDraft?'Click corner '+(abZoneDraft.length+1)+' of 4 on the camera preview':(abZone.pts.length===4?(abZone.on?'Zone active':'Zone off'):'No zone');}
+  function abDrawIdleZone(){if(abMainPipe.active||abM2Pipe.active)return;oCtx.clearRect(0,0,abPoseOv.width,abPoseOv.height);abDrawZone(oCtx,abPoseOv.width,abPoseOv.height,abZoneMirror());}
+  abZOn.checked=abZone.on;abZoneInfoRefresh();
+  abZSet.addEventListener('click',()=>{
+    if(!abCamStream){abZInfo.textContent='Start the camera first';return;}
+    abZoneDraft=[];abPoseOv.style.pointerEvents='auto';abPoseOv.style.cursor='crosshair';abZoneInfoRefresh();abDrawIdleZone();
+  });
+  abZClear.addEventListener('click',()=>{abZone.pts=[];abZoneDraft=null;abPoseOv.style.pointerEvents='none';abPoseOv.style.cursor='';abZoneSave();abZoneInfoRefresh();abDrawIdleZone();});
+  abZOn.addEventListener('change',()=>{abZone.on=abZOn.checked;abZoneSave();abZoneInfoRefresh();abDrawIdleZone();});
+  abPoseOv.addEventListener('click',e=>{
+    if(!abZoneDraft)return;
+    const r=abPoseOv.getBoundingClientRect(),mx=(e.clientX-r.left)/r.width,my=(e.clientY-r.top)/r.height;
+    abZoneDraft.push({x:Math.max(0,Math.min(1,abZoneMirror()?1-mx:mx)),y:Math.max(0,Math.min(1,my))});
+    if(abZoneDraft.length===4){
+      const c={x:abZoneDraft.reduce((a,p)=>a+p.x,0)/4,y:abZoneDraft.reduce((a,p)=>a+p.y,0)/4};
+      abZone.pts=abZoneDraft.slice().sort((a,b)=>Math.atan2(a.y-c.y,a.x-c.x)-Math.atan2(b.y-c.y,b.x-c.x));   // any click order gives a proper quadrilateral
+      abZone.on=true;abZOn.checked=true;abZoneDraft=null;abPoseOv.style.pointerEvents='none';abPoseOv.style.cursor='';abZoneSave();
+    }
+    abZoneInfoRefresh();abDrawIdleZone();
+  });
+
+  const abLockStatus=document.getElementById('ab-lock-status');
+  const abActivePipe=()=>abMainPipe.active?abMainPipe:(abM2Pipe.active?abM2Pipe:null);
+  document.getElementById('ab-lock-btn').addEventListener('click',()=>{
+    const p=abActivePipe(),t=p&&p.tr;
+    if(!t||!t.lockNearest){abLockStatus.textContent='Multi only';return;}
+    let cx=t.W/2,cy=t.H/2;if(abZoneReady()){cx=abZone.pts.reduce((a,q)=>a+q.x,0)/4*t.W;cy=abZone.pts.reduce((a,q)=>a+q.y,0)/4*t.H;}
+    abLockStatus.textContent=t.lockNearest(cx,cy)!=null?'Locked':'Nobody found';
+  });
+  document.getElementById('ab-unlock-btn').addEventListener('click',()=>{const p=abActivePipe();if(p&&p.tr&&p.tr.unlock){p.tr.unlock();abLockStatus.textContent='Off';}});
+
+  const abLogBtn=document.getElementById('ab-log-btn'),abLogDl=document.getElementById('ab-log-dl'),abLogInfo=document.getElementById('ab-log-info');
+  const AB_LOG_HEAD='time_s,camera,width,height,cam_fps,pose_fps,seg_fps,flow_pct,joints_avg,conf_avg,tracked_pct,people,rejected,outside_zone,low_light,zone_on';
+  abLogBtn.addEventListener('click',()=>{
+    abLogOn=!abLogOn;
+    if(abLogOn){abLogRows=[];abLogT0=performance.now();abLogLast=0;abLogDl.disabled=true;abLogBtn.textContent='Stop log';abLogInfo.textContent='recording…';}
+    else{abLogBtn.textContent='Record log';abLogDl.disabled=!abLogRows.length;abLogInfo.textContent=abLogRows.length+' rows';}
+  });
+  abLogDl.addEventListener('click',()=>{
+    const blob=new Blob([AB_LOG_HEAD+'\n'+abLogRows.join('\n')+'\n'],{type:'text/csv'}),a=document.createElement('a');
+    a.href=URL.createObjectURL(blob);a.download='motion-artboard-log-'+new Date().toISOString().replace(/[:.]/g,'-').slice(0,19)+'.csv';document.body.appendChild(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(a.href),2000);
+  });
   const abM2StartBtn=document.getElementById('ab-m2-start-cam-btn');
   const abM2StopBtn=document.getElementById('ab-m2-stop-cam-btn');
   const abM2Status=document.getElementById('ab-m2-cam-status');

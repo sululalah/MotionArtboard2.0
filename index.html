@@ -70,6 +70,36 @@
         </div>
       </div>
       <div class="ab-card">
+        <div class="ab-card-title">Camera</div>
+        <div class="control-row" style="align-items:center;gap:0.45rem;"><span class="sep">Device</span><select id="ab-cam-device" style="flex:1;min-width:110px;"><option value="">Default camera</option></select></div>
+        <div class="control-row" style="align-items:center;gap:0.45rem;"><span class="sep">Quality</span><select id="ab-cam-res" style="flex:1;min-width:110px;"><option value="480">640 × 480</option><option value="720" selected>1280 × 720</option><option value="1080">1920 × 1080</option></select></div>
+        <div class="control-row"><span class="sep">Low light</span><input type="range" id="ab-lowlight" min="0" max="100" step="1" value="0"><span class="value-display" id="ab-lowlight-v">0</span></div>
+        <div id="ab-cam-info" style="font-size:0.58rem;color:var(--text3);line-height:1.35;min-height:1.2em;"></div>
+      </div>
+      <div class="ab-card">
+        <div class="ab-card-title">Stage</div>
+        <div class="control-row" style="align-items:center;gap:0.45rem;flex-wrap:wrap;">
+          <button type="button" class="btn" id="ab-zone-set">Set zone</button>
+          <button type="button" class="btn" id="ab-zone-clear">Clear</button>
+          <label style="font-size:0.62rem;display:flex;align-items:center;gap:0.25rem;"><input type="checkbox" id="ab-zone-on" checked> Use zone</label>
+        </div>
+        <div id="ab-zone-info" style="font-size:0.58rem;color:var(--text3);line-height:1.35;min-height:1.2em;">No zone</div>
+        <div class="control-row" style="align-items:center;gap:0.45rem;flex-wrap:wrap;">
+          <button type="button" class="btn" id="ab-lock-btn">Lock performer</button>
+          <button type="button" class="btn" id="ab-unlock-btn">Unlock</button>
+          <span id="ab-lock-status" style="font-size:0.6rem;color:var(--text3);">Off</span>
+        </div>
+      </div>
+      <div class="ab-card">
+        <div class="ab-card-title">Diagnostics</div>
+        <pre id="ab-diag" style="font-family:inherit;font-size:0.6rem;color:var(--text2);line-height:1.5;white-space:pre-wrap;min-height:4.5em;">Start the camera to see live numbers.</pre>
+        <div class="control-row" style="align-items:center;gap:0.45rem;flex-wrap:wrap;">
+          <button type="button" class="btn" id="ab-log-btn">Record log</button>
+          <button type="button" class="btn" id="ab-log-dl" disabled>Download CSV</button>
+          <span id="ab-log-info" style="font-size:0.58rem;color:var(--text3);"></span>
+        </div>
+      </div>
+      <div class="ab-card">
         <div class="ab-card-title">Brush</div>
         <div class="control-row"><span class="sep" id="ab-brush-label">Size</span><input type="range" id="ab-brush-slider" min="4" max="200" step="1" value="14"><span class="value-display" id="ab-brush-display">14px</span></div>
         <div class="control-row"><span class="sep">Fade</span><input type="range" id="ab-fade-slider" min="0" max="100" step="1" value="2"><span class="value-display" id="ab-fade-display">2</span></div>

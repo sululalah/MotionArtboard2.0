@@ -488,6 +488,7 @@
       this.cfg = Object.assign({}, DEFAULTS, MULTI_DEFAULTS, opts || {});
       this.W = 0; this.H = 0; this.FW = 0; this.FH = 0; this.fs = 1;
       this.people = []; this.nextId = 1; this.frameId = 0; this.lastT = 0; this.mask = null; this.lastOwners = [];
+      this.lockId = null; this.lockState = 'off'; this.lockPos = null; this.lockLostT = 0;   // performer lock: only the locked person is reported
       this._gone = { flowOk: 0, flowTried: 0, poseRejected: 0, poseAccepted: 0, segAssists: 0 };
     }
     configure(o) { Object.assign(this.cfg, o); this.people.forEach(p => p.tr.configure(o)); }
@@ -495,10 +496,10 @@
       if (W === this.W && H === this.H) return;
       this.W = W; this.H = H;
       this.FW = this.cfg.flowWidth; this.FH = Math.max(24, Math.round(H * this.FW / W)); this.fs = this.FW / W;
-      this.people = []; this.mask = null; this.lastOwners = [];
+      this.people = []; this.mask = null; this.lastOwners = []; this.unlock();
     }
     flowSize() { return { w: this.FW, h: this.FH }; }
-    reset() { this.people = []; this.mask = null; this.frameId = 0; this.lastOwners = []; }
+    reset() { this.people = []; this.mask = null; this.frameId = 0; this.lastOwners = []; this.unlock(); }
     get peopleCount() { return this.people.length; }
     get stats() {
       const t = Object.assign({}, this._gone);
@@ -522,7 +523,31 @@
         const s = p.tr.stats; Object.keys(this._gone).forEach(k => { this._gone[k] += s[k] || 0; });   // keep the running totals monotonic
         return false;
       });
+      this._lockStep(t);
       return this.frameId;
+    }
+
+    // ── performer lock ──
+    // lockNearest(x, y): lock to the visible person closest to (x, y) in pixels. Returns the id (or null).
+    lockNearest(x, y) {
+      let best = null, bd = Infinity;
+      this.people.forEach(p => { const i = this._personInfo(p); if (!i.n) return; const d = Math.hypot(i.cx - x, i.cy - y) / i.S; if (d < bd) { bd = d; best = p; } });
+      if (!best) return null;
+      this.lockId = best.id; this.lockState = 'locked'; this.lockPos = this._personInfo(best); return best.id;
+    }
+    unlock() { this.lockId = null; this.lockState = 'off'; this.lockPos = null; }
+    _lockStep(t) {
+      if (this.lockId == null) return;
+      const p = this.people.find(q => q.id === this.lockId);
+      if (p) { const i = this._personInfo(p); if (i.n) this.lockPos = i; this.lockState = 'locked'; return; }
+      // the locked dancer left: wait for someone to appear close to where they were (jump tolerance 3 body lengths, 4 s)
+      if (this.lockState !== 'searching') { this.lockState = 'searching'; this.lockLostT = t; }
+      this.people.forEach(q => this._lockAdopt(q, t));     // someone may already be standing there
+    }
+    _lockAdopt(person, t) {
+      if (this.lockState !== 'searching' || this.lockId === person.id || !this.lockPos || t - this.lockLostT > 4000) return;
+      const i = this._personInfo(person);
+      if (Math.hypot(i.cx - this.lockPos.cx, i.cy - this.lockPos.cy) / Math.max(this.lockPos.S, 1) < 3) { this.lockId = person.id; this.lockState = 'locked'; }
     }
 
     // ── association ──
@@ -581,6 +606,7 @@
         const person = { id: this.nextId++, tr, emptySince: null, lastPoseT: t };
         this.people.push(person);
         tr.ingestPose(c.raw, frameId, t);
+        this._lockAdopt(person, t);
       });
     }
 
@@ -593,7 +619,7 @@
 
     /** [{id, pose, tr}] for everybody who currently has at least one visible joint */
     getPeople(t) {
-      return this.people.map(p => ({ id: p.id, pose: p.tr.getPose(t), tr: p.tr })).filter(x => x.pose.visibleCount > 0);
+      return this.people.filter(p => this.lockId == null || p.id === this.lockId).map(p => ({ id: p.id, pose: p.tr.getPose(t), tr: p.tr })).filter(x => x.pose.visibleCount > 0);
     }
 
     /** Silhouette → (person, part). Each pixel goes to the person whose bone is nearest, then to that bone's part;
